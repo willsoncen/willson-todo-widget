@@ -18,8 +18,8 @@ android {
         targetSdk = 34
         // 每次发版递增 versionCode，Release tag 同步为 v<versionCode>（如 v5），
         // App 内更新靠它比较新旧。
-        versionCode = 8
-        versionName = "1.7"
+        versionCode = 9
+        versionName = "1.8"
     }
     signingConfigs {
         getByName("debug") {

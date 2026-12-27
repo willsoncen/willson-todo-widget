@@ -4,6 +4,7 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.app.DatePickerDialog
 import android.app.Dialog
+import android.app.TimePickerDialog
 import android.graphics.Color
 import android.graphics.Typeface
 import android.text.Editable
@@ -23,6 +24,71 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import java.time.LocalDate
+import java.time.LocalDateTime
+import java.time.LocalTime
+import java.time.format.DateTimeFormatter
+
+/** v9 提醒时间选择：先选日期再选时间，回调 ISO 本地时间（yyyy-MM-ddTHH:mm）。 */
+fun pickRemindDateTime(
+    activity: Activity,
+    palette: TodoPalette,
+    current: String,
+    onPicked: (String) -> Unit
+) {
+    val base = ReminderScheduler.parseRemindAt(current)
+        ?: LocalDateTime.of(TodoDates.today(), LocalTime.of(9, 0))
+    DatePickerDialog(
+        activity,
+        palette.dialogThemeRes,
+        { _, y, m, d ->
+            TimePickerDialog(
+                activity,
+                palette.dialogThemeRes,
+                { _, hh, mm ->
+                    val picked = LocalDateTime.of(y, m + 1, d, hh, mm)
+                    onPicked(picked.format(DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm")))
+                },
+                base.hour,
+                base.minute,
+                true
+            ).show()
+        },
+        base.year,
+        base.monthValue - 1,
+        base.dayOfMonth
+    ).show()
+}
+
+/** v9 重复规则选择：不重复 / 每天 / 每周 / 每月。 */
+fun pickRepeatRule(
+    activity: Activity,
+    palette: TodoPalette,
+    current: String,
+    onPicked: (String) -> Unit
+) {
+    val options = listOf("" to "不重复", "daily" to "每天", "weekly" to "每周", "monthly" to "每月")
+    val labels = options.map { (key, label) -> if (key == current) "✓ $label" else label }.toTypedArray()
+    AlertDialog.Builder(activity, palette.dialogThemeRes)
+        .setTitle("重复")
+        .setItems(labels) { _, which -> onPicked(options[which].first) }
+        .show()
+}
+
+/** 已设提醒时点 chip：改时间 / 清除提醒。 */
+fun editOrClearRemind(
+    activity: Activity,
+    palette: TodoPalette,
+    current: String,
+    onChanged: (String) -> Unit
+) {
+    AlertDialog.Builder(activity, palette.dialogThemeRes)
+        .setTitle("提醒 · ${ReminderScheduler.formatRemindLabel(current)}")
+        .setItems(arrayOf("修改提醒时间", "清除提醒")) { _, which ->
+            if (which == 0) pickRemindDateTime(activity, palette, current, onChanged)
+            else onChanged("")
+        }
+        .show()
+}
 
 /**
  * Todoist 风格底部速记弹窗：
@@ -33,7 +99,7 @@ fun showQuickAddSheet(
     palette: TodoPalette,
     defaultDue: String,
     defaultDomain: String,
-    onSubmit: (title: String, due: String, domain: String) -> Unit
+    onSubmit: (title: String, due: String, domain: String, remindAt: String, repeatRule: String) -> Unit
 ): Dialog {
     val dialog = Dialog(activity, R.style.Theme_WillsonTodo_BottomSheet)
     val today = TodoDates.today()
@@ -42,6 +108,8 @@ fun showQuickAddSheet(
 
     var selectedDue = defaultDue
     var selectedDomain = defaultDomain.ifBlank { "inbox" }
+    var selectedRemindAt = ""
+    var selectedRepeatRule = ""
 
     val overlay = FrameLayout(activity).apply {
         setBackgroundColor(Color.TRANSPARENT)
@@ -298,6 +366,49 @@ fun showQuickAddSheet(
             )
         }
 
+        // 提醒 + 重复（v9）
+        val sep2 = View(activity).apply { setBackgroundColor(palette.divider) }
+        chipRow.addView(
+            sep2,
+            LinearLayout.LayoutParams(activity.dp(1f), activity.dp(18f)).apply { marginEnd = gap }
+        )
+        val remindLabel = ReminderScheduler.formatRemindLabel(selectedRemindAt)
+        chipRow.addView(
+            buildChip(
+                label = if (remindLabel.isEmpty()) "提醒" else remindLabel,
+                iconRes = R.drawable.ic_bell,
+                active = selectedRemindAt.isNotEmpty(),
+                activeColor = palette.tomorrowOrange,
+                activeBg = palette.tomorrowOrangeSoft
+            ) {
+                if (selectedRemindAt.isEmpty()) {
+                    pickRemindDateTime(activity, palette, selectedRemindAt) {
+                        selectedRemindAt = it; renderChipsAndFooter()
+                    }
+                } else {
+                    editOrClearRemind(activity, palette, selectedRemindAt) {
+                        selectedRemindAt = it; renderChipsAndFooter()
+                    }
+                }
+            },
+            LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginEnd = gap }
+        )
+        val repeatLabel = ReminderScheduler.repeatLabel(selectedRepeatRule)
+        chipRow.addView(
+            buildChip(
+                label = if (repeatLabel.isEmpty()) "重复" else repeatLabel,
+                iconRes = R.drawable.ic_repeat,
+                active = selectedRepeatRule.isNotEmpty(),
+                activeColor = palette.upcomingPurple,
+                activeBg = withAlpha(palette.upcomingPurple, 0.14f)
+            ) {
+                pickRepeatRule(activity, palette, selectedRepeatRule) {
+                    selectedRepeatRule = it; renderChipsAndFooter()
+                }
+            },
+            LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginEnd = gap }
+        )
+
         // 底栏摘要
         val domSpec = domainSpec(selectedDomain, palette)
         val iconRes = if (domSpec.key == "inbox") R.drawable.ic_nav_inbox else R.drawable.ic_hash
@@ -321,7 +432,7 @@ fun showQuickAddSheet(
         if (text.isEmpty()) return
         performTodoHaptic(sendBtn, strong = true)
         dialog.dismiss()
-        onSubmit(text, selectedDue, selectedDomain)
+        onSubmit(text, selectedDue, selectedDomain, selectedRemindAt, selectedRepeatRule)
     }
 
     sendBtn.setOnClickListener { submit() }
@@ -384,7 +495,7 @@ fun showTaskDetailSheet(
     activity: Activity,
     palette: TodoPalette,
     task: TodoTask,
-    onSave: (newTitle: String, newDue: String) -> Unit,
+    onSave: (newTitle: String, newDue: String, newRemindAt: String, newRepeatRule: String) -> Unit,
     onToggleDone: () -> Unit,
     onDelete: () -> Unit
 ): Dialog {
@@ -393,6 +504,8 @@ fun showTaskDetailSheet(
     val todayStr = today.toString()
     val tomorrowStr = today.plusDays(1).toString()
     var selectedDue = task.due
+    var selectedRemindAt = task.remindAt
+    var selectedRepeatRule = task.normalizedRepeat
 
     val overlay = FrameLayout(activity).apply {
         setBackgroundColor(Color.TRANSPARENT)
@@ -454,10 +567,10 @@ fun showTaskDetailSheet(
         background = circleRippleDrawable(Color.TRANSPARENT, palette.ripple)
         setOnClickListener {
             AlertDialog.Builder(activity, palette.dialogThemeRes)
-                .setTitle("删除待办？")
-                .setMessage("确定要永久删除「${task.title}」吗？")
+                .setTitle("移到回收站？")
+                .setMessage("「${task.title}」将移到回收站，可随时恢复。")
                 .setNegativeButton("取消", null)
-                .setPositiveButton("删除") { _, _ ->
+                .setPositiveButton("移到回收站") { _, _ ->
                     dialog.dismiss()
                     onDelete()
                 }
@@ -561,6 +674,36 @@ fun showTaskDetailSheet(
                 selectedDue = ""; renderDateChips()
             }
         }
+
+        // 提醒 + 重复（v9）
+        val remindLabel = ReminderScheduler.formatRemindLabel(selectedRemindAt)
+        addDateChip(
+            if (remindLabel.isEmpty()) "🔔 提醒" else "🔔 $remindLabel",
+            selectedRemindAt.isNotEmpty(),
+            palette.tomorrowOrange,
+            palette.tomorrowOrangeSoft
+        ) {
+            if (selectedRemindAt.isEmpty()) {
+                pickRemindDateTime(activity, palette, selectedRemindAt) {
+                    selectedRemindAt = it; renderDateChips()
+                }
+            } else {
+                editOrClearRemind(activity, palette, selectedRemindAt) {
+                    selectedRemindAt = it; renderDateChips()
+                }
+            }
+        }
+        val repeatLabel = ReminderScheduler.repeatLabel(selectedRepeatRule)
+        addDateChip(
+            if (repeatLabel.isEmpty()) "🔁 重复" else "🔁 $repeatLabel",
+            selectedRepeatRule.isNotEmpty(),
+            palette.upcomingPurple,
+            withAlpha(palette.upcomingPurple, 0.14f)
+        ) {
+            pickRepeatRule(activity, palette, selectedRepeatRule) {
+                selectedRepeatRule = it; renderDateChips()
+            }
+        }
     }
     renderDateChips()
 
@@ -607,8 +750,10 @@ fun showTaskDetailSheet(
             val newTitle = titleInput.text.toString().trim()
             if (newTitle.isEmpty()) return@setOnClickListener
             dialog.dismiss()
-            if (newTitle != task.title || selectedDue != task.due) {
-                onSave(newTitle, selectedDue)
+            if (newTitle != task.title || selectedDue != task.due ||
+                selectedRemindAt != task.remindAt || selectedRepeatRule != task.normalizedRepeat
+            ) {
+                onSave(newTitle, selectedDue, selectedRemindAt, selectedRepeatRule)
             }
         }
     }

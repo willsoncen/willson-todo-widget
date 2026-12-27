@@ -26,8 +26,15 @@ data class TodoTask(
     val domain: String = "inbox",
     val priority: String = "normal",
     val createdAt: String = "",
-    val completedAt: String = ""
+    val completedAt: String = "",
+    // v9 三件套契约字段（服务端未上线时缺失为空串，客户端容错不崩）
+    val deletedAt: String = "",
+    val remindAt: String = "",
+    val repeatRule: String = ""
 ) {
+    val isDeleted: Boolean get() = deletedAt.isNotBlank()
+    val normalizedRepeat: String
+        get() = repeatRule.trim().lowercase().takeIf { it in setOf("daily", "weekly", "monthly") } ?: ""
     fun normalizedDomain(): String {
         val d = domain.trim().lowercase()
         return when {
@@ -500,34 +507,96 @@ object TodoApi {
     }
 
     // ---- 待办 API（与 PWA 同源）----
-    private fun authed(context: Context, path: String, method: String = "GET", body: String? = null): JSONObject {
+    /** 带状态码的请求结果，供 v9 新接口多端点容错（404/405 时换下一条）。 */
+    private data class AuthedResp(val code: Int, val json: JSONObject)
+
+    private fun authedRaw(context: Context, path: String, method: String = "GET", body: String? = null): AuthedResp {
         val token = SecureStore.token(context) ?: throw AuthExpiredException()
         val r = request("$TODO_BASE$path", method, body, token)
         if (r.code == 401 || r.code == 302 || r.code == 303) {
             SecureStore.clearIfMatches(context, token)
             throw AuthExpiredException()
         }
-        if (r.code !in 200..299) throw Exception("请求失败 (${r.code})")
         saveRotatedCookie(context, r)
-        return JSONObject(r.body.ifBlank { "{}" })
+        val json = try { JSONObject(r.body.ifBlank { "{}" }) } catch (_: Exception) { JSONObject() }
+        return AuthedResp(r.code, json)
+    }
+
+    private fun authed(context: Context, path: String, method: String = "GET", body: String? = null): JSONObject {
+        val r = authedRaw(context, path, method, body)
+        if (r.code !in 200..299) throw Exception("请求失败 (${r.code})")
+        return r.json
+    }
+
+    /** 可空字符串字段容错：缺失 / JSON null / 字面 "null" 都归一为空串。 */
+    private fun optClean(t: JSONObject, key: String): String {
+        if (!t.has(key) || t.isNull(key)) return ""
+        val v = t.optString(key).trim()
+        return if (v.equals("null", ignoreCase = true)) "" else v
     }
 
     private fun parseTask(t: JSONObject): TodoTask = TodoTask(
         id = t.optString("id"),
         title = t.optString("title").ifBlank { t.optString("text") },
-        due = t.optString("due"),
+        due = optClean(t, "due"),
         done = t.optBoolean("done") || t.optString("status") == "done",
         domain = t.optString("domain", "inbox").ifBlank { "inbox" },
         priority = t.optString("priority", "normal").ifBlank { "normal" },
-        createdAt = t.optString("created_at"),
-        completedAt = t.optString("completed_at")
+        createdAt = optClean(t, "created_at"),
+        completedAt = optClean(t, "completed_at"),
+        deletedAt = optClean(t, "deleted_at"),
+        remindAt = optClean(t, "remind_at"),
+        repeatRule = optClean(t, "repeat_rule")
     )
+
+    private fun parseTaskList(o: JSONObject): List<TodoTask> {
+        val arr: JSONArray = o.optJSONArray("tasks") ?: o.optJSONArray("trash")
+            ?: o.optJSONArray("items") ?: JSONArray()
+        return (0 until arr.length()).mapNotNull { i ->
+            arr.optJSONObject(i)?.let { parseTask(it) }
+        }
+    }
 
     fun allTasks(context: Context, includeDone: Boolean = true): List<TodoTask> {
         val flag = if (includeDone) "1" else "0"
         val o = authed(context, "/api/tasks?include_done=$flag")
-        val arr: JSONArray = o.optJSONArray("tasks") ?: JSONArray()
-        return (0 until arr.length()).map { i -> parseTask(arr.getJSONObject(i)) }
+        // 软删任务不进主列表（服务端若混在列表里也滤掉）
+        return parseTaskList(o).filter { !it.isDeleted }
+    }
+
+    /**
+     * 回收站列表。服务端接口并行开发中，按约定顺序容错尝试：
+     * include_deleted 查询 → /api/tasks/trash → deleted=1。
+     * 全部失败/未上线时返回空列表（不崩，界面显示空回收站）。
+     */
+    fun trashTasks(context: Context): List<TodoTask> {
+        val attempts = listOf(
+            "/api/tasks?include_done=1&include_deleted=1",
+            "/api/tasks/trash",
+            "/api/tasks?include_done=1&deleted=1"
+        )
+        for (path in attempts) {
+            try {
+                val r = authedRaw(context, path)
+                if (r.code in 200..299) {
+                    val all = parseTaskList(r.json)
+                    // 专用回收站端点返回的即已删项（字段缺失也认）；查询参数路线按 deleted_at 过滤
+                    val deleted = if (path.contains("/trash")) {
+                        all.map { if (it.isDeleted) it else it.copy(deletedAt = it.createdAt.ifBlank { "deleted" }) }
+                    } else {
+                        all.filter { it.isDeleted }
+                    }
+                    if (deleted.isNotEmpty()) return deleted.sortedByDescending { it.deletedAt }
+                    // 第一条返回 200 但无已删项：可能回收站真空，也可能参数被旧服务端忽略，
+                    // 继续试下一条；都试完仍空才认定为空。
+                }
+            } catch (e: AuthExpiredException) {
+                throw e
+            } catch (_: Exception) {
+                // 换下一条
+            }
+        }
+        return emptyList()
     }
 
     fun todayTasks(context: Context): List<TodoTask> {
@@ -545,27 +614,74 @@ object TodoApi {
         authed(context, "/api/tasks/${URLEncoder.encode(id, "UTF-8")}/reopen", "POST", "{}")
     }
 
+    /** v9 起删除为软删除（服务端置 deleted_at，进回收站可恢复）。 */
     fun deleteTask(context: Context, id: String) {
         authed(context, "/api/tasks/${URLEncoder.encode(id, "UTF-8")}/delete", "POST", "{}")
     }
 
-    fun addTask(context: Context, title: String, due: String = "", domain: String = "inbox"): TodoTask? {
+    /** 从回收站恢复。容错顺序：POST /restore → PATCH deleted_at=null。 */
+    fun restoreTask(context: Context, id: String) {
+        val enc = URLEncoder.encode(id, "UTF-8")
+        val r = authedRaw(context, "/api/tasks/$enc/restore", "POST", "{}")
+        if (r.code in 200..299) return
+        if (r.code != 404 && r.code != 405) throw Exception("恢复失败 (${r.code})")
+        val body = JSONObject().put("deleted_at", JSONObject.NULL).toString()
+        val r2 = authedRaw(context, "/api/tasks/$enc", "PATCH", body)
+        if (r2.code !in 200..299) throw Exception("恢复失败 (${r2.code})")
+    }
+
+    /** 彻底删除（不可恢复）。容错顺序：POST /purge → DELETE → POST /delete?permanent=1。 */
+    fun purgeTask(context: Context, id: String) {
+        val enc = URLEncoder.encode(id, "UTF-8")
+        val attempts = listOf(
+            Triple("/api/tasks/$enc/purge", "POST", "{}"),
+            Triple("/api/tasks/$enc", "DELETE", null),
+            Triple("/api/tasks/$enc/delete?permanent=1", "POST", "{}")
+        )
+        var lastCode = 0
+        for ((path, method, body) in attempts) {
+            val r = authedRaw(context, path, method, body)
+            if (r.code in 200..299) return
+            lastCode = r.code
+            if (r.code != 404 && r.code != 405) break
+        }
+        throw Exception("彻底删除失败 ($lastCode)")
+    }
+
+    fun addTask(
+        context: Context,
+        title: String,
+        due: String = "",
+        domain: String = "inbox",
+        remindAt: String = "",
+        repeatRule: String = ""
+    ): TodoTask? {
         val body = JSONObject()
             .put("title", title)
             .put("due", due)
             .put("domain", domain.ifBlank { "inbox" })
-            .toString()
-        val res = authed(context, "/api/tasks", "POST", body)
+        // 契约字段：空值显式传 null（清提醒/不重复），服务端未上线时忽略未知字段
+        body.put("remind_at", remindAt.ifBlank { JSONObject.NULL })
+        body.put("repeat_rule", repeatRule.ifBlank { JSONObject.NULL })
+        val res = authed(context, "/api/tasks", "POST", body.toString())
         val t = res.optJSONObject("task")
         return if (t != null) parseTask(t) else null
     }
 
-    fun editTask(context: Context, id: String, title: String, due: String): TodoTask? {
+    fun editTask(
+        context: Context,
+        id: String,
+        title: String,
+        due: String,
+        remindAt: String = "",
+        repeatRule: String = ""
+    ): TodoTask? {
         val body = JSONObject()
             .put("title", title)
             .put("due", due)
-            .toString()
-        val res = authed(context, "/api/tasks/${URLEncoder.encode(id, "UTF-8")}", "PATCH", body)
+        body.put("remind_at", remindAt.ifBlank { JSONObject.NULL })
+        body.put("repeat_rule", repeatRule.ifBlank { JSONObject.NULL })
+        val res = authed(context, "/api/tasks/${URLEncoder.encode(id, "UTF-8")}", "PATCH", body.toString())
         val t = res.optJSONObject("task")
         return if (t != null) parseTask(t) else null
     }

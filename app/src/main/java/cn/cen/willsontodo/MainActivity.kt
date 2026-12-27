@@ -54,6 +54,7 @@ class MainActivity : Activity() {
         data class Category(val domain: String) : SubPage
         data object AllOpen : SubPage
         data object Completed : SubPage
+        data object Trash : SubPage
         data object Settings : SubPage
     }
 
@@ -89,6 +90,8 @@ class MainActivity : Activity() {
     private var subPage: SubPage = SubPage.None
     private var selectedUpcomingDate: String? = null // null = 全部即将到来
     private var tasksCache: List<TodoTask> = emptyList()
+    private var trashCache: List<TodoTask> = emptyList()
+    private var trashLoading = false
     private val completingIds = mutableSetOf<String>()
     private val pendingTaskJobs = mutableMapOf<String, Job>()
 
@@ -139,6 +142,7 @@ class MainActivity : Activity() {
         applyPaletteToChrome()
         renderAll()
         handleRedeemIntent(intent)
+        requestNotificationPermissionIfNeeded()
         checkUpdate(manual = false)
     }
 
@@ -540,7 +544,7 @@ class MainActivity : Activity() {
         sbLp.bottomMargin = if (showNav) dp(70f) else dp(18f)
         snackbar.layoutParams = sbLp
 
-        val activeTab = if (subPage is SubPage.Category || subPage == SubPage.AllOpen || subPage == SubPage.Completed) {
+        val activeTab = if (subPage is SubPage.Category || subPage == SubPage.AllOpen || subPage == SubPage.Completed || subPage == SubPage.Trash) {
             MainTab.BROWSE
         } else {
             currentTab
@@ -615,6 +619,14 @@ class MainActivity : Activity() {
                 headerSettingsBtn.visibility = View.GONE
                 headerDivider.visibility = View.VISIBLE
             }
+            SubPage.Trash -> {
+                headerTitle.text = "回收站"
+                headerSubtitle.visibility = View.VISIBLE
+                headerSubtitle.text = if (trashCache.isNotEmpty()) "共 ${trashCache.size} 项 · 可恢复或彻底删除" else "删除的待办会先到这里"
+                headerRefreshBtn.visibility = if (loggedIn) View.VISIBLE else View.GONE
+                headerSettingsBtn.visibility = View.GONE
+                headerDivider.visibility = View.VISIBLE
+            }
             SubPage.None -> {
                 headerDivider.visibility = View.GONE
                 when (currentTab) {
@@ -660,7 +672,7 @@ class MainActivity : Activity() {
         }
 
         // FAB 显隐：登录后在所有待办页和浏览页都可一键速记；设置页与已完成页隐藏
-        val showFab = loggedIn && subPage != SubPage.Settings && subPage != SubPage.Completed
+        val showFab = loggedIn && subPage != SubPage.Settings && subPage != SubPage.Completed && subPage != SubPage.Trash
         fabBtn.visibility = if (showFab) View.VISIBLE else View.GONE
     }
 
@@ -731,6 +743,7 @@ class MainActivity : Activity() {
             is SubPage.Category -> renderCategoryPage(sp.domain)
             SubPage.AllOpen -> renderAllOpenPage()
             SubPage.Completed -> renderCompletedPage()
+            SubPage.Trash -> renderTrashPage()
             SubPage.Settings -> Unit
             SubPage.None -> when (currentTab) {
                 MainTab.TODAY -> renderTodayPage()
@@ -1175,6 +1188,21 @@ class MainActivity : Activity() {
             },
             LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
         )
+        addCardDivider(viewCard)
+        viewCard.addView(
+            buildBrowseRow(
+                iconRes = R.drawable.ic_trash,
+                iconColor = palette.textSecondary,
+                title = "回收站",
+                subtitle = "已删除待办，可恢复",
+                countText = if (loggedIn && trashCache.isNotEmpty()) trashCache.size.toString() else null
+            ) {
+                subPage = SubPage.Trash
+                renderAll()
+                loadTrash()
+            },
+            LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
+        )
         container.addView(viewCard, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
 
         // 系统与设置入口
@@ -1538,8 +1566,12 @@ class MainActivity : Activity() {
 
         val displayDue = showDue && task.due.isNotEmpty()
         val displayDomain = showDomain && domKey != "inbox"
+        val remindLabel = ReminderScheduler.formatRemindLabel(task.remindAt)
+        val repeatLabel = ReminderScheduler.repeatLabel(task.normalizedRepeat)
+        val displayRemind = remindLabel.isNotEmpty()
+        val displayRepeat = repeatLabel.isNotEmpty()
 
-        if (displayDue || displayDomain) {
+        if (displayDue || displayDomain || displayRemind || displayRepeat) {
             val metaRow = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -1563,6 +1595,47 @@ class MainActivity : Activity() {
                         }
                         textSize = 12f
                         setTextColor(dueColor)
+                    },
+                    LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT)
+                )
+            }
+
+            if (displayRemind) {
+                val c = if (task.done) palette.textMuted else palette.tomorrowOrange
+                metaRow.addView(
+                    ImageView(this).apply {
+                        setImageDrawable(tintedDrawable(this@MainActivity, R.drawable.ic_bell, c))
+                    },
+                    LinearLayout.LayoutParams(dp(13f), dp(13f)).apply {
+                        marginEnd = dp(4f)
+                        if (displayDue) marginStart = dp(10f)
+                    }
+                )
+                metaRow.addView(
+                    TextView(this).apply {
+                        text = remindLabel
+                        textSize = 12f
+                        setTextColor(c)
+                    },
+                    LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT)
+                )
+            }
+            if (displayRepeat) {
+                val c = if (task.done) palette.textMuted else palette.upcomingPurple
+                metaRow.addView(
+                    ImageView(this).apply {
+                        setImageDrawable(tintedDrawable(this@MainActivity, R.drawable.ic_repeat, c))
+                    },
+                    LinearLayout.LayoutParams(dp(13f), dp(13f)).apply {
+                        marginEnd = dp(4f)
+                        if (displayDue || displayRemind) marginStart = dp(10f)
+                    }
+                )
+                metaRow.addView(
+                    TextView(this).apply {
+                        text = repeatLabel
+                        textSize = 12f
+                        setTextColor(c)
                     },
                     LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT)
                 )
@@ -1614,7 +1687,7 @@ class MainActivity : Activity() {
                 activity = this,
                 palette = palette,
                 task = task,
-                onSave = { newTitle, newDue -> editTask(task, newTitle, newDue) },
+                onSave = { newTitle, newDue, newRemind, newRepeat -> editTask(task, newTitle, newDue, newRemind, newRepeat) },
                 onToggleDone = {
                     if (task.done) {
                         reopenTaskWithAnimation(task, checkbox, titleView, rowWrapper)
@@ -1644,6 +1717,7 @@ class MainActivity : Activity() {
         if (!completingIds.add(task.id)) return
 
         performTodoHaptic(checkbox, strong = true)
+        ReminderScheduler.cancel(this, task.id)
         titleView.paintFlags = titleView.paintFlags or Paint.STRIKE_THRU_TEXT_FLAG
         titleView.animate().alpha(0.42f).setDuration(180L).start()
 
@@ -1689,6 +1763,7 @@ class MainActivity : Activity() {
         performTodoHaptic(rootFrame, strong = false)
         completingIds.remove(task.id)
         updateLocalTaskDone(task.id, done = false)
+        ReminderScheduler.sync(this, tasksCache)
         renderAll()
 
         val prevJob = pendingTaskJobs[task.id]
@@ -1831,12 +1906,12 @@ class MainActivity : Activity() {
                 MainTab.BROWSE -> TodoDates.todayStr() to "inbox"
             }
         }
-        showQuickAddSheet(this, palette, defaultDue, defaultDomain) { title, due, domain ->
-            addTask(title, due, domain)
+        showQuickAddSheet(this, palette, defaultDue, defaultDomain) { title, due, domain, remindAt, repeatRule ->
+            addTask(title, due, domain, remindAt, repeatRule)
         }
     }
 
-    private fun addTask(title: String, due: String, domain: String) {
+    private fun addTask(title: String, due: String, domain: String, remindAt: String = "", repeatRule: String = "") {
         if (SecureStore.token(this) == null) {
             toast("请先登录")
             return
@@ -1848,7 +1923,9 @@ class MainActivity : Activity() {
             due = due,
             done = false,
             domain = domain.ifBlank { "inbox" },
-            priority = "normal"
+            priority = "normal",
+            remindAt = remindAt,
+            repeatRule = repeatRule
         )
         tasksCache = listOf(optimistic) + tasksCache
         renderAll()
@@ -1856,7 +1933,7 @@ class MainActivity : Activity() {
         scope.launch {
             try {
                 val created = withContext(Dispatchers.IO) {
-                    TodoApi.addTask(this@MainActivity, title, due, domain)
+                    TodoApi.addTask(this@MainActivity, title, due, domain, remindAt, repeatRule)
                 }
                 if (created != null) {
                     tasksCache = tasksCache.map { if (it.id == tempId) created else it }
@@ -1874,15 +1951,15 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun editTask(task: TodoTask, newTitle: String, newDue: String) {
+    private fun editTask(task: TodoTask, newTitle: String, newDue: String, newRemindAt: String = "", newRepeatRule: String = "") {
         tasksCache = tasksCache.map {
-            if (it.id == task.id) it.copy(title = newTitle, due = newDue) else it
+            if (it.id == task.id) it.copy(title = newTitle, due = newDue, remindAt = newRemindAt, repeatRule = newRepeatRule) else it
         }
         renderAll()
         scope.launch {
             try {
                 withContext(Dispatchers.IO) {
-                    TodoApi.editTask(this@MainActivity, task.id, newTitle, newDue)
+                    TodoApi.editTask(this@MainActivity, task.id, newTitle, newDue, newRemindAt, newRepeatRule)
                 }
                 updateWidgets()
                 refreshTasks(manual = false)
@@ -1898,18 +1975,203 @@ class MainActivity : Activity() {
     private fun deleteTask(task: TodoTask) {
         val snapshot = tasksCache
         tasksCache = tasksCache.filterNot { it.id == task.id }
+        ReminderScheduler.cancel(this, task.id)
         renderAll()
         scope.launch {
             try {
                 withContext(Dispatchers.IO) { TodoApi.deleteTask(this@MainActivity, task.id) }
                 updateWidgets()
-                showTodoSnackbar("已删除「${task.title.take(14)}」")
+                trashCache = listOf(task.copy(deletedAt = "deleted")) +
+                    trashCache.filterNot { it.id == task.id }
+                showTodoSnackbar("已移到回收站「${task.title.take(14)}」", "撤销") {
+                    restoreTask(task, fromUndo = true)
+                }
             } catch (e: AuthExpiredException) {
                 handleAuthExpired()
             } catch (e: Exception) {
                 tasksCache = snapshot
                 renderAll()
                 toast("删除失败：${e.message}")
+            }
+        }
+    }
+
+    private fun restoreTask(task: TodoTask, fromUndo: Boolean = false) {
+        val trashSnapshot = trashCache
+        trashCache = trashCache.filterNot { it.id == task.id }
+        if (tasksCache.none { it.id == task.id }) {
+            tasksCache = listOf(task.copy(deletedAt = "")) + tasksCache
+        }
+        renderAll()
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) { TodoApi.restoreTask(this@MainActivity, task.id) }
+                updateWidgets()
+                if (!fromUndo) showTodoSnackbar("已恢复「${task.title.take(14)}」")
+                refreshTasks(manual = false)
+            } catch (e: AuthExpiredException) {
+                handleAuthExpired()
+            } catch (e: Exception) {
+                trashCache = trashSnapshot
+                renderAll()
+                toast("恢复失败：${e.message}")
+                refreshTasks(manual = false)
+            }
+        }
+    }
+
+    private fun purgeTask(task: TodoTask) {
+        AlertDialog.Builder(this, palette.dialogThemeRes)
+            .setTitle("彻底删除？")
+            .setMessage("「${task.title}」将被彻底删除，无法恢复。确定吗？")
+            .setNegativeButton("取消", null)
+            .setPositiveButton("彻底删除") { _, _ ->
+                val snapshot = trashCache
+                trashCache = trashCache.filterNot { it.id == task.id }
+                ReminderScheduler.cancel(this, task.id)
+                renderAll()
+                scope.launch {
+                    try {
+                        withContext(Dispatchers.IO) { TodoApi.purgeTask(this@MainActivity, task.id) }
+                        showTodoSnackbar("已彻底删除「${task.title.take(14)}」")
+                    } catch (e: AuthExpiredException) {
+                        handleAuthExpired()
+                    } catch (e: Exception) {
+                        trashCache = snapshot
+                        renderAll()
+                        toast("彻底删除失败：${e.message}")
+                    }
+                }
+            }
+            .show()
+    }
+
+    private fun loadTrash() {
+        if (SecureStore.token(this) == null || trashLoading) return
+        trashLoading = true
+        if (subPage == SubPage.Trash) renderAll()
+        scope.launch {
+            try {
+                val items = withContext(Dispatchers.IO) { TodoApi.trashTasks(this@MainActivity) }
+                trashCache = items
+            } catch (e: AuthExpiredException) {
+                handleAuthExpired()
+            } catch (_: Exception) {
+                // 回收站接口未上线时保持现有缓存，不打扰
+            } finally {
+                trashLoading = false
+                renderAll()
+            }
+        }
+    }
+
+    // ---- 回收站页 ----
+    private fun renderTrashPage() {
+        if (trashLoading && trashCache.isEmpty()) {
+            renderLoadingState()
+            return
+        }
+        if (trashCache.isEmpty()) {
+            val empty = EmptyStateView(this).apply {
+                bind(
+                    kind = EmptyKind.ALL,
+                    palette = palette,
+                    title = "回收站是空的",
+                    subtitle = "删除的待办会先到这里，可恢复或彻底删除。",
+                    accentColor = palette.textSecondary
+                )
+            }
+            pageContainer.addView(empty, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            return
+        }
+        for (t in trashCache) {
+            pageContainer.addView(buildTrashRow(t))
+        }
+    }
+
+    private fun buildTrashRow(task: TodoTask): LinearLayout {
+        val wrapper = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(palette.bg)
+        }
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(18f), dp(12f), dp(14f), dp(12f))
+        }
+        val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        body.addView(
+            TextView(this).apply {
+                text = task.title
+                textSize = 15.5f
+                setTextColor(palette.textSecondary)
+            },
+            LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
+        )
+        val meta = buildString {
+            if (task.due.isNotEmpty()) append("原日期 ${TodoDates.formatTaskDueMeta(task.due, TodoDates.today())}")
+            val rl = ReminderScheduler.repeatLabel(task.normalizedRepeat)
+            if (rl.isNotEmpty()) {
+                if (isNotEmpty()) append(" · ")
+                append(rl)
+            }
+        }
+        if (meta.isNotEmpty()) {
+            body.addView(
+                TextView(this).apply {
+                    text = meta
+                    textSize = 12f
+                    setTextColor(palette.textMuted)
+                    setPadding(0, dp(4f), 0, 0)
+                },
+                LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
+            )
+        }
+        row.addView(body, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        row.addView(
+            TextView(this).apply {
+                text = "恢复"
+                textSize = 13.5f
+                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                setTextColor(palette.todayGreen)
+                background = rippleRoundedDrawable(palette.todayGreenSoft, palette.ripple, dpF(9f))
+                setPadding(dp(14f), dp(8f), dp(14f), dp(8f))
+                setOnClickListener {
+                    performTodoHaptic(this, strong = false)
+                    restoreTask(task)
+                }
+            },
+            LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginEnd = dp(8f) }
+        )
+        row.addView(
+            TextView(this).apply {
+                text = "彻底删除"
+                textSize = 13.5f
+                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                setTextColor(palette.danger)
+                background = rippleRoundedDrawable(palette.overdueSoft, palette.ripple, dpF(9f))
+                setPadding(dp(14f), dp(8f), dp(14f), dp(8f))
+                setOnClickListener {
+                    performTodoHaptic(this, strong = false)
+                    purgeTask(task)
+                }
+            },
+            LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT)
+        )
+        wrapper.addView(row, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        wrapper.addView(
+            View(this).apply { setBackgroundColor(palette.divider) },
+            LinearLayout.LayoutParams(MATCH_PARENT, dp(0.7f)).apply { marginStart = dp(18f) }
+        )
+        return wrapper
+    }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= 33) {
+            val granted = checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) ==
+                android.content.pm.PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 1001)
             }
         }
     }
@@ -1970,6 +2232,7 @@ class MainActivity : Activity() {
                     TodoApi.allTasks(this@MainActivity, includeDone = true)
                 }
                 tasksCache = tasks
+                ReminderScheduler.sync(this@MainActivity, tasks)
                 hasLoadedOnce = true
                 lastLoadError = null
                 isLoadingTasks = false

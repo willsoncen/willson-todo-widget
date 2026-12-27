@@ -3,6 +3,10 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <!-- 勾选待办时的轻触震动反馈 -->
     <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- v9 本地提醒通知 -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
     <!-- redeem 授权前的指纹/锁屏认证（framework BiometricPrompt，API 28+） -->
     <uses-permission android:name="android.permission.USE_BIOMETRIC" />
     <!-- App 内自更新：下载新版 APK 后拉起安装（首次需用户在系统设置里授权一次） -->
@@ -39,6 +43,19 @@
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/file_paths" />
         </provider>
+        <receiver
+            android:name=".ReminderReceiver"
+            android:exported="false" />
+        <receiver
+            android:name=".BootReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="android.intent.action.TIMEZONE_CHANGED" />
+                <action android:name="android.intent.action.TIME_SET" />
+            </intent-filter>
+        </receiver>
         <receiver
             android:name=".TodoWidgetReceiver"
             android:exported="true"
