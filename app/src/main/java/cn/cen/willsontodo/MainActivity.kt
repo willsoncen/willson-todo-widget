@@ -256,10 +256,12 @@ class MainActivity : Activity() {
                 val req = withContext(Dispatchers.IO) { TodoApi.startLogin() }
                 status.text = "确认码 ${req.code}\n已推送确认链接到微信/Telegram，核对确认码一致后点确认（2 分钟内）。"
                 var token: String? = null
-                repeat(60) {
+                var attempts = 0
+                while (attempts < 60) {
+                    attempts++
                     delay(2000)
                     token = withContext(Dispatchers.IO) { TodoApi.pollLogin(req) }
-                    if (token != null) return@repeat
+                    if (token != null) break
                 }
                 if (token == null) throw Exception("等待确认超时，请重新发起")
                 SecureStore.saveToken(this@MainActivity, token!!)
