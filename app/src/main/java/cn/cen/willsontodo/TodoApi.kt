@@ -116,6 +116,16 @@ object TodoApi {
         return Resp(code, body, cookies)
     }
 
+    private fun extractError(body: String, code: Int, fallback: String): String {
+        val msg = try { JSONObject(body).optString("error") } catch (_: Exception) { "" }
+        return if (msg.isNotBlank()) msg else "$fallback ($code)"
+    }
+
+    private fun extractSessionCookie(setCookies: List<String>): String? {
+        val cookie = setCookies.firstOrNull { it.trimStart().startsWith("arm_gate_session=") } ?: return null
+        return cookie.substringAfter("arm_gate_session=").substringBefore(";")
+    }
+
     // ---- 手机确认登录（复用 auth-gate 现有流程）----
     data class LoginRequest(val id: String, val secret: String, val code: String)
 
@@ -134,13 +144,74 @@ object TodoApi {
         val o = JSONObject(r.body)
         return when (o.optString("status")) {
             "pending" -> null
-            "approved" -> {
-                val cookie = r.setCookies.firstOrNull { it.startsWith("arm_gate_session=") }
-                    ?: throw Exception("已确认但未收到会话，请重试")
-                cookie.substringAfter("arm_gate_session=").substringBefore(";")
-            }
+            "approved" -> extractSessionCookie(r.setCookies)
+                ?: throw Exception("已确认但未收到会话，请重试")
             else -> throw Exception("登录请求已过期，请重新发起")
         }
+    }
+
+    // ---- 设备密钥身份（EC P-256 登记 / 签名重登 / 签名批准浏览器）----
+    data class RegisteredDevice(val deviceId: String, val fingerprint: String, val name: String)
+
+    fun registerDevice(context: Context, name: String, publicKeySpkiB64: String): RegisteredDevice {
+        val token = SecureStore.token(context) ?: throw AuthExpiredException()
+        val body = JSONObject()
+            .put("name", name)
+            .put("public_key", publicKeySpkiB64)
+            .put("platform", "android")
+            .toString()
+        val r = request("$AUTH_BASE/api/auth/devices/register", "POST", body, token)
+        if (r.code == 401 || r.code == 302 || r.code == 303) {
+            SecureStore.clear(context)
+            throw AuthExpiredException()
+        }
+        if (r.code !in 200..299) throw Exception(extractError(r.body, r.code, "登记设备失败"))
+        val o = JSONObject(r.body)
+        return RegisteredDevice(
+            deviceId = o.getString("device_id"),
+            fingerprint = o.optString("fingerprint"),
+            name = o.optString("name", name)
+        )
+    }
+
+    private fun requestDeviceChallenge(deviceId: String, purpose: String): String {
+        val body = JSONObject()
+            .put("device_id", deviceId)
+            .put("purpose", purpose)
+            .toString()
+        val r = request("$AUTH_BASE/api/auth/devices/challenge", "POST", body)
+        if (r.code !in 200..299) throw Exception(extractError(r.body, r.code, "获取挑战失败"))
+        return JSONObject(r.body).getString("nonce")
+    }
+
+    /** 使用设备私钥签名重登，返回新会话令牌（由调用方存入 SecureStore）。 */
+    fun deviceLogin(deviceId: String): String {
+        val nonce = requestDeviceChallenge(deviceId, "login")
+        val signature = DeviceKey.sign("willson-device-login:$deviceId:$nonce")
+        val body = JSONObject()
+            .put("device_id", deviceId)
+            .put("nonce", nonce)
+            .put("signature", signature)
+            .toString()
+        val r = request("$AUTH_BASE/api/auth/devices/login", "POST", body)
+        if (r.code !in 200..299) throw Exception(extractError(r.body, r.code, "设备签名登录失败"))
+        return extractSessionCookie(r.setCookies)
+            ?: throw Exception("登录成功但未收到会话，请重试")
+    }
+
+    /** 使用设备私钥签名批准浏览器 pending 登录确认码。 */
+    fun approveBrowserLogin(deviceId: String, code: String) {
+        val cleanCode = code.trim()
+        val nonce = requestDeviceChallenge(deviceId, "approve")
+        val signature = DeviceKey.sign("willson-device-approve:$deviceId:$cleanCode:$nonce")
+        val body = JSONObject()
+            .put("device_id", deviceId)
+            .put("code", cleanCode)
+            .put("nonce", nonce)
+            .put("signature", signature)
+            .toString()
+        val r = request("$AUTH_BASE/api/auth/devices/approve", "POST", body)
+        if (r.code !in 200..299) throw Exception(extractError(r.body, r.code, "签名批准失败"))
     }
 
     // ---- 待办 API（与 PWA 同源）----

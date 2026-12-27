@@ -2,9 +2,12 @@ package cn.cen.willsontodo
 
 import android.app.Activity
 import android.graphics.Color
+import android.os.Build
 import android.os.Bundle
+import android.text.InputFilter
 import android.text.InputType
 import android.view.Gravity
+import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.Button
@@ -22,15 +25,25 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 class MainActivity : Activity() {
-    private val scope = CoroutineScope(Dispatchers.Main + Job())
+    private val job = Job()
+    private val scope = CoroutineScope(Dispatchers.Main + job)
     private lateinit var status: TextView
     private lateinit var listBox: LinearLayout
     private lateinit var input: EditText
     private lateinit var loginBtn: Button
+    private lateinit var deviceLoginBtn: Button
+    private lateinit var deviceInfo: TextView
+    private lateinit var deviceNameInput: EditText
+    private lateinit var registerDeviceBtn: Button
+    private lateinit var registerRow: LinearLayout
+    private lateinit var approveRow: LinearLayout
+    private lateinit var approveCodeInput: EditText
+    private lateinit var approveBtn: Button
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val pad = (16 * resources.displayMetrics.density).toInt()
+        val halfPad = pad / 2
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor("#111318"))
@@ -44,7 +57,7 @@ class MainActivity : Activity() {
         status = TextView(this).apply {
             textSize = 14f
             setTextColor(Color.parseColor("#9AA0A6"))
-            setPadding(0, pad / 2, 0, pad / 2)
+            setPadding(0, halfPad, 0, halfPad)
         }
         root.addView(status)
         loginBtn = Button(this).apply {
@@ -52,6 +65,62 @@ class MainActivity : Activity() {
             setOnClickListener { startLogin() }
         }
         root.addView(loginBtn, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+
+        deviceLoginBtn = Button(this).apply {
+            text = "设备签名登录"
+            setOnClickListener { startDeviceLogin() }
+        }
+        root.addView(deviceLoginBtn, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+
+        // 设备身份卡片：登记可信设备 & 签名批准浏览器登录
+        val deviceCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#1B1E26"))
+            setPadding(pad * 3 / 4, halfPad, pad * 3 / 4, halfPad)
+        }
+        deviceInfo = TextView(this).apply {
+            textSize = 13f
+            setTextColor(Color.parseColor("#9AA0A6"))
+        }
+        deviceCard.addView(deviceInfo)
+
+        registerRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        deviceNameInput = EditText(this).apply {
+            hint = "设备名称"
+            setText(DeviceKey.deviceName(this@MainActivity) ?: Build.MODEL)
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#80868B"))
+            inputType = InputType.TYPE_CLASS_TEXT
+            filters = arrayOf(InputFilter.LengthFilter(40))
+        }
+        registerRow.addView(deviceNameInput, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        registerDeviceBtn = Button(this).apply {
+            text = "登记本机为可信设备"
+            setOnClickListener { registerCurrentDevice() }
+        }
+        registerRow.addView(registerDeviceBtn)
+        deviceCard.addView(registerRow)
+
+        approveRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        approveCodeInput = EditText(this).apply {
+            hint = "浏览器 6 位确认码"
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#80868B"))
+            inputType = InputType.TYPE_CLASS_NUMBER
+            filters = arrayOf(InputFilter.LengthFilter(6))
+        }
+        approveRow.addView(approveCodeInput, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        approveBtn = Button(this).apply {
+            text = "签名批准浏览器登录"
+            setOnClickListener { approveBrowser() }
+        }
+        approveRow.addView(approveBtn)
+        deviceCard.addView(approveRow)
+
+        root.addView(deviceCard, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+            topMargin = halfPad
+            bottomMargin = halfPad
+        })
 
         val addRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         input = EditText(this).apply {
@@ -77,7 +146,13 @@ class MainActivity : Activity() {
             setTextColor(Color.parseColor("#80868B"))
         })
         setContentView(root)
+        updateDeviceUi()
         refresh()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        job.cancel()
     }
 
     override fun onResume() {
@@ -85,14 +160,36 @@ class MainActivity : Activity() {
         refresh()
     }
 
+    private fun updateDeviceUi() {
+        val loggedIn = SecureStore.token(this) != null
+        val devId = DeviceKey.deviceId(this)
+        val devName = DeviceKey.deviceName(this)
+        val fp = DeviceKey.fingerprint(this)?.take(8)
+        deviceLoginBtn.visibility = if (!loggedIn && devId != null) View.VISIBLE else View.GONE
+        deviceLoginBtn.text = if (!devName.isNullOrBlank()) "设备签名登录（$devName）" else "设备签名登录"
+        registerRow.visibility = if (loggedIn) View.VISIBLE else View.GONE
+        approveRow.visibility = if (devId != null) View.VISIBLE else View.GONE
+        deviceInfo.text = when {
+            devId != null -> "已登记可信设备：${devName ?: Build.MODEL}" + (if (!fp.isNullOrBlank()) " · 指纹 $fp" else "")
+            loggedIn -> "本机尚未登记为可信设备（登记后可私钥签名重登及批准浏览器）"
+            else -> "登录后可将本机登记为可信设备"
+        }
+    }
+
     private fun refresh() {
+        updateDeviceUi()
         if (SecureStore.token(this) == null) {
-            status.text = "未登录。点下面按钮，微信/Telegram 会收到确认链接，核对确认码后批准。"
-            loginBtn.visibility = android.view.View.VISIBLE
+            val hasDevice = DeviceKey.deviceId(this) != null
+            status.text = if (hasDevice) {
+                "未登录。可点「设备签名登录」直接重登，或走手机确认登录。"
+            } else {
+                "未登录。点下面按钮，微信/Telegram 会收到确认链接，核对确认码后批准。"
+            }
+            loginBtn.visibility = View.VISIBLE
             listBox.removeAllViews()
             return
         }
-        loginBtn.visibility = android.view.View.GONE
+        loginBtn.visibility = View.GONE
         status.text = "加载中…"
         scope.launch {
             try {
@@ -102,7 +199,8 @@ class MainActivity : Activity() {
                 updateWidgets()
             } catch (e: AuthExpiredException) {
                 status.text = "登录已过期，请重新登录"
-                loginBtn.visibility = android.view.View.VISIBLE
+                loginBtn.visibility = View.VISIBLE
+                updateDeviceUi()
             } catch (e: Exception) {
                 status.text = "加载失败：${e.message}"
             }
@@ -171,6 +269,69 @@ class MainActivity : Activity() {
                 status.text = "登录失败：${e.message}"
             } finally {
                 loginBtn.isEnabled = true
+            }
+        }
+    }
+
+    private fun registerCurrentDevice() {
+        if (SecureStore.token(this) == null) { toast("请先登录"); return }
+        val name = deviceNameInput.text.toString().trim().ifEmpty { Build.MODEL }
+        registerDeviceBtn.isEnabled = false
+        scope.launch {
+            try {
+                val reg = withContext(Dispatchers.IO) {
+                    val pubB64 = DeviceKey.publicKeySpkiBase64()
+                    TodoApi.registerDevice(this@MainActivity, name, pubB64)
+                }
+                DeviceKey.saveDevice(this@MainActivity, reg.deviceId, reg.name, reg.fingerprint)
+                deviceNameInput.setText(reg.name)
+                updateDeviceUi()
+                toast("已登记设备「${reg.name}」")
+            } catch (e: AuthExpiredException) {
+                toast("登录已过期，请重新登录")
+                refresh()
+            } catch (e: Exception) {
+                toast("登记失败：${e.message}")
+            } finally {
+                registerDeviceBtn.isEnabled = true
+            }
+        }
+    }
+
+    private fun startDeviceLogin() {
+        val devId = DeviceKey.deviceId(this)
+        if (devId.isNullOrBlank()) { toast("本机尚未登记"); return }
+        deviceLoginBtn.isEnabled = false
+        status.text = "正在使用设备私钥签名登录…"
+        scope.launch {
+            try {
+                val token = withContext(Dispatchers.IO) { TodoApi.deviceLogin(devId) }
+                SecureStore.saveToken(this@MainActivity, token)
+                toast("设备签名登录成功")
+                refresh()
+            } catch (e: Exception) {
+                status.text = "设备签名登录失败：${e.message}"
+            } finally {
+                deviceLoginBtn.isEnabled = true
+            }
+        }
+    }
+
+    private fun approveBrowser() {
+        val devId = DeviceKey.deviceId(this)
+        if (devId.isNullOrBlank()) { toast("请先登记本机为可信设备"); return }
+        val code = approveCodeInput.text.toString().trim()
+        if (!Regex("^\\d{6}$").matches(code)) { toast("请输入 6 位确认码"); return }
+        approveBtn.isEnabled = false
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) { TodoApi.approveBrowserLogin(devId, code) }
+                approveCodeInput.text.clear()
+                toast("已签名批准浏览器登录")
+            } catch (e: Exception) {
+                toast("批准失败：${e.message}")
+            } finally {
+                approveBtn.isEnabled = true
             }
         }
     }
