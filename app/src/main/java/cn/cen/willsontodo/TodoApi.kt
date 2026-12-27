@@ -6,6 +6,7 @@ import android.security.keystore.KeyProperties
 import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.IOException
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
@@ -26,10 +27,36 @@ object SecureStore {
     private const val PREFS = "secure_store"
     private const val KEY_ALIAS = "willson_todo_session_key"
     private const val PREF_TOKEN = "session_token_enc"
+    private const val PREF_PENDING_LOGIN = "pending_login_enc"
+    private val lock = Any()
 
-    private fun key(): SecretKey {
+    private fun prefs(context: Context) =
+        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    private fun existingKey(): SecretKey? {
+        return try {
+            val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+            ks.getKey(KEY_ALIAS, null) as? SecretKey
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun loadOrCreateKey(forceRecreate: Boolean = false): SecretKey {
         val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        (ks.getEntry(KEY_ALIAS, null) as? KeyStore.SecretKeyEntry)?.let { return it.secretKey }
+        if (forceRecreate) {
+            try {
+                if (ks.containsAlias(KEY_ALIAS)) ks.deleteEntry(KEY_ALIAS)
+            } catch (_: Exception) {
+                // 忽略旧条目删除异常，继续重建
+            }
+        } else {
+            try {
+                (ks.getKey(KEY_ALIAS, null) as? SecretKey)?.let { return it }
+            } catch (_: Exception) {
+                try { ks.deleteEntry(KEY_ALIAS) } catch (_: Exception) {}
+            }
+        }
         val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
         gen.init(
             KeyGenParameterSpec.Builder(
@@ -44,41 +71,141 @@ object SecureStore {
         return gen.generateKey()
     }
 
-    fun saveToken(context: Context, token: String) {
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, key())
-        val ct = cipher.doFinal(token.toByteArray(Charsets.UTF_8))
-        val packed = Base64.encodeToString(cipher.iv, Base64.NO_WRAP) + ":" +
-            Base64.encodeToString(ct, Base64.NO_WRAP)
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .edit().putString(PREF_TOKEN, packed).apply()
+    private fun encrypt(plain: String): String {
+        fun doEncrypt(secretKey: SecretKey): String {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, secretKey)
+            val ct = cipher.doFinal(plain.toByteArray(Charsets.UTF_8))
+            return Base64.encodeToString(cipher.iv, Base64.NO_WRAP) + ":" +
+                Base64.encodeToString(ct, Base64.NO_WRAP)
+        }
+        return try {
+            doEncrypt(loadOrCreateKey(forceRecreate = false))
+        } catch (_: Exception) {
+            // Keystore 条目偶发失效/损坏时重建一次再加密
+            doEncrypt(loadOrCreateKey(forceRecreate = true))
+        }
     }
 
-    fun token(context: Context): String? {
-        val packed = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getString(PREF_TOKEN, null) ?: return null
+    private fun decrypt(packed: String): String? {
         return try {
-            val (ivB64, ctB64) = packed.split(":", limit = 2)
+            val parts = packed.split(":", limit = 2)
+            if (parts.size != 2) return null
+            val secretKey = existingKey() ?: return null
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(
-                Cipher.DECRYPT_MODE, key(),
-                GCMParameterSpec(128, Base64.decode(ivB64, Base64.NO_WRAP))
+                Cipher.DECRYPT_MODE, secretKey,
+                GCMParameterSpec(128, Base64.decode(parts[0], Base64.NO_WRAP))
             )
-            String(cipher.doFinal(Base64.decode(ctB64, Base64.NO_WRAP)), Charsets.UTF_8)
-        } catch (e: Exception) {
+            String(cipher.doFinal(Base64.decode(parts[1], Base64.NO_WRAP)), Charsets.UTF_8)
+        } catch (_: Exception) {
             null
         }
     }
 
+    fun saveToken(context: Context, token: String) {
+        val clean = token.trim()
+        require(clean.isNotEmpty()) { "会话令牌为空" }
+        synchronized(lock) {
+            val packed = encrypt(clean)
+            if (!prefs(context).edit().putString(PREF_TOKEN, packed).commit()) {
+                throw IllegalStateException("保存会话失败")
+            }
+        }
+    }
+
+    /** 原子落盘新会话令牌并清除待确认登录记录，避免切后台/杀进程导致状态不一致。 */
+    fun saveTokenAndClearPending(context: Context, token: String) {
+        val clean = token.trim()
+        require(clean.isNotEmpty()) { "会话令牌为空" }
+        synchronized(lock) {
+            val packed = encrypt(clean)
+            val ok = prefs(context).edit()
+                .putString(PREF_TOKEN, packed)
+                .remove(PREF_PENDING_LOGIN)
+                .commit()
+            if (!ok) throw IllegalStateException("保存会话失败")
+        }
+    }
+
+    fun token(context: Context): String? {
+        synchronized(lock) {
+            val packed = prefs(context).getString(PREF_TOKEN, null) ?: return null
+            return decrypt(packed)?.trim()?.takeIf { it.isNotEmpty() }
+        }
+    }
+
     fun clear(context: Context) {
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .edit().remove(PREF_TOKEN).apply()
+        synchronized(lock) {
+            prefs(context).edit().remove(PREF_TOKEN).commit()
+        }
+    }
+
+    /** 仅当当前保存的令牌仍等于 expectedToken 时清理，防止旧请求的 401/302 误删刚登录的新令牌。 */
+    fun clearIfMatches(context: Context, expectedToken: String) {
+        synchronized(lock) {
+            if (token(context) == expectedToken) {
+                prefs(context).edit().remove(PREF_TOKEN).commit()
+            }
+        }
+    }
+
+    /** 加密持久化进行中的手机确认登录请求（含 poll_secret），切微信期间被杀进程后回 App 仍可赎回。 */
+    fun savePendingLogin(context: Context, req: TodoApi.LoginRequest) {
+        synchronized(lock) {
+            val json = JSONObject()
+                .put("id", req.id)
+                .put("secret", req.secret)
+                .put("code", req.code)
+                .put("expires_at", req.expiresAtMs)
+                .toString()
+            val packed = encrypt(json)
+            prefs(context).edit().putString(PREF_PENDING_LOGIN, packed).commit()
+        }
+    }
+
+    fun pendingLogin(context: Context): TodoApi.LoginRequest? {
+        synchronized(lock) {
+            val packed = prefs(context).getString(PREF_PENDING_LOGIN, null) ?: return null
+            val raw = decrypt(packed) ?: run {
+                prefs(context).edit().remove(PREF_PENDING_LOGIN).apply()
+                return null
+            }
+            return try {
+                val o = JSONObject(raw)
+                val id = o.optString("id")
+                val secret = o.optString("secret")
+                val code = o.optString("code")
+                val expiresAt = o.optLong("expires_at", 0L)
+                if (id.isBlank() || secret.isBlank() || code.isBlank()) {
+                    prefs(context).edit().remove(PREF_PENDING_LOGIN).apply()
+                    null
+                } else {
+                    TodoApi.LoginRequest(id, secret, code, expiresAt)
+                }
+            } catch (_: Exception) {
+                prefs(context).edit().remove(PREF_PENDING_LOGIN).apply()
+                null
+            }
+        }
+    }
+
+    fun clearPendingLogin(context: Context, expectedId: String? = null) {
+        synchronized(lock) {
+            if (expectedId != null) {
+                val cur = pendingLogin(context)
+                if (cur != null && cur.id != expectedId) return
+            }
+            prefs(context).edit().remove(PREF_PENDING_LOGIN).commit()
+        }
     }
 }
 
 object TodoApi {
     private const val AUTH_BASE = "https://auth.arm.202237.xyz"
     private const val TODO_BASE = "https://calendar.arm.202237.xyz/auth/todo"
+    private val SET_COOKIE_SESSION_REGEX = Regex("(?:^|,\\s*)arm_gate_session=([^;,\\s]+)")
+    private val pollLock = Any()
 
     private data class Resp(val code: Int, val body: String, val setCookies: List<String>)
 
@@ -86,12 +213,15 @@ object TodoApi {
         url: String,
         method: String = "GET",
         jsonBody: String? = null,
-        cookieToken: String? = null
+        cookieToken: String? = null,
+        connectTimeoutMs: Int = 10000,
+        readTimeoutMs: Int = 15000
     ): Resp {
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
             requestMethod = method
-            connectTimeout = 10000
-            readTimeout = 15000
+            connectTimeout = connectTimeoutMs
+            readTimeout = readTimeoutMs
+            useCaches = false
             instanceFollowRedirects = false
             setRequestProperty("Accept", "application/json")
             setRequestProperty("User-Agent", "WillsonTodo-Android/1.0")
@@ -103,17 +233,20 @@ object TodoApi {
                 setRequestProperty("Content-Type", "application/json")
             }
         }
-        if (jsonBody != null) {
-            OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(jsonBody) }
+        return try {
+            if (jsonBody != null) {
+                OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(jsonBody) }
+            }
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val body = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+            val cookies = conn.headerFields.entries
+                .filter { it.key?.equals("Set-Cookie", ignoreCase = true) == true }
+                .flatMap { it.value.orEmpty() }
+            Resp(code, body, cookies)
+        } finally {
+            conn.disconnect()
         }
-        val code = conn.responseCode
-        val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-        val body = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
-        val cookies = conn.headerFields.entries
-            .filter { it.key?.equals("Set-Cookie", ignoreCase = true) == true }
-            .flatMap { it.value }
-        conn.disconnect()
-        return Resp(code, body, cookies)
     }
 
     private fun extractError(body: String, code: Int, fallback: String): String {
@@ -121,9 +254,21 @@ object TodoApi {
         return if (msg.isNotBlank()) msg else "$fallback ($code)"
     }
 
-    private fun extractSessionCookie(setCookies: List<String>): String? {
-        val cookie = setCookies.firstOrNull { it.trimStart().startsWith("arm_gate_session=") } ?: return null
-        return cookie.substringAfter("arm_gate_session=").substringBefore(";")
+    /**
+     * 从多条 Set-Cookie（如 arm_gate_session + auth_hint）中提取非空 arm_gate_session 值；
+     * 兼容多头乱序、代理按逗号合并以及前置清空 Cookie（arm_gate_session=; Max-Age=0）。
+     */
+    internal fun extractSessionCookie(setCookies: List<String>): String? {
+        var found: String? = null
+        for (raw in setCookies) {
+            for (m in SET_COOKIE_SESSION_REGEX.findAll(raw.trimStart())) {
+                val value = m.groupValues[1].trim()
+                if (value.isNotEmpty()) {
+                    found = value
+                }
+            }
+        }
+        return found
     }
 
     /**
@@ -139,26 +284,90 @@ object TodoApi {
     }
 
     // ---- 手机确认登录（复用 auth-gate 现有流程）----
-    data class LoginRequest(val id: String, val secret: String, val code: String)
+    data class LoginRequest(
+        val id: String,
+        val secret: String,
+        val code: String,
+        val expiresAtMs: Long = System.currentTimeMillis() + 120_000L
+    )
+
+    sealed interface PollResult {
+        data object Pending : PollResult
+        data class Approved(val token: String) : PollResult
+        data object AlreadyLoggedIn : PollResult
+        data object Expired : PollResult
+    }
 
     fun startLogin(): LoginRequest {
         val r = request("$AUTH_BASE/api/auth/qr/start", "POST", "{}")
-        if (r.code != 200) throw Exception("发起登录失败 (${r.code})")
+        if (r.code != 200) throw Exception(extractError(r.body, r.code, "发起登录失败"))
         val o = JSONObject(r.body)
-        return LoginRequest(o.getString("id"), o.getString("secret"), o.getString("code"))
+        val secret = o.optString("poll_secret").ifBlank { o.getString("secret") }
+        val expiresInSec = o.optLong("expires_in", 120L).coerceIn(30L, 600L)
+        return LoginRequest(
+            id = o.getString("id"),
+            secret = secret,
+            code = o.getString("code"),
+            expiresAtMs = System.currentTimeMillis() + expiresInSec * 1000L
+        )
     }
 
-    /** 返回会话令牌；仍在等待确认时返回 null；过期抛异常。 */
-    fun pollLogin(req: LoginRequest): String? {
-        val q = "id=${URLEncoder.encode(req.id, "UTF-8")}&secret=${URLEncoder.encode(req.secret, "UTF-8")}"
-        val r = request("$AUTH_BASE/api/auth/qr/status?$q")
-        if (r.code != 200) throw Exception("登录状态查询失败 (${r.code})")
+    /** 发起手机确认登录并立刻落盘待确认凭据，防止切后台期间 Activity 销毁丢失。 */
+    fun startAndSaveLogin(context: Context): LoginRequest {
+        val req = startLogin()
+        SecureStore.savePendingLogin(context.applicationContext, req)
+        return req
+    }
+
+    /**
+     * 查询一次手机确认状态（POST JSON 携带 id + poll_secret/secret）。
+     * 瞬态网络/5xx 抛 IOException 供调用方重试；expired/used 返回 Expired。
+     */
+    fun pollLogin(req: LoginRequest): PollResult {
+        val body = JSONObject()
+            .put("id", req.id)
+            .put("poll_secret", req.secret)
+            .put("secret", req.secret)
+            .toString()
+        val r = request(
+            url = "$AUTH_BASE/api/auth/qr/status",
+            method = "POST",
+            jsonBody = body,
+            connectTimeoutMs = 6000,
+            readTimeoutMs = 8000
+        )
+        if (r.code != 200) throw IOException(extractError(r.body, r.code, "登录状态查询失败"))
         val o = JSONObject(r.body)
         return when (o.optString("status")) {
-            "pending" -> null
-            "approved" -> extractSessionCookie(r.setCookies)
-                ?: throw Exception("已确认但未收到会话，请重试")
-            else -> throw Exception("登录请求已过期，请重新发起")
+            "pending" -> PollResult.Pending
+            "approved" -> {
+                val token = extractSessionCookie(r.setCookies)
+                    ?: throw IllegalStateException("已确认但未收到会话，请重试")
+                PollResult.Approved(token)
+            }
+            "expired", "used" -> PollResult.Expired
+            else -> throw IOException("登录状态响应异常：${o.optString("status")}")
+        }
+    }
+
+    /**
+     * 串行查询并立即原子落盘会话：qr/status 在服务端为一次性消费，
+     * 串行加锁防止并发竞争；拿到 token 后在返回前同步落盘，即使调用协程随后被取消也不丢登录态。
+     */
+    fun pollAndSaveLogin(context: Context, req: LoginRequest): PollResult {
+        val appCtx = context.applicationContext
+        synchronized(pollLock) {
+            if (SecureStore.token(appCtx) != null) {
+                SecureStore.clearPendingLogin(appCtx)
+                return PollResult.AlreadyLoggedIn
+            }
+            val res = pollLogin(req)
+            when (res) {
+                is PollResult.Approved -> SecureStore.saveTokenAndClearPending(appCtx, res.token)
+                PollResult.Expired -> SecureStore.clearPendingLogin(appCtx, req.id)
+                PollResult.Pending, PollResult.AlreadyLoggedIn -> Unit
+            }
+            return res
         }
     }
 
@@ -174,7 +383,7 @@ object TodoApi {
             .toString()
         val r = request("$AUTH_BASE/api/auth/devices/register", "POST", body, token)
         if (r.code == 401 || r.code == 302 || r.code == 303) {
-            SecureStore.clear(context)
+            SecureStore.clearIfMatches(context, token)
             throw AuthExpiredException()
         }
         if (r.code !in 200..299) throw Exception(extractError(r.body, r.code, "登记设备失败"))
@@ -276,7 +485,7 @@ object TodoApi {
         val token = SecureStore.token(context) ?: throw AuthExpiredException()
         val r = request("$TODO_BASE$path", method, body, token)
         if (r.code == 401 || r.code == 302 || r.code == 303) {
-            SecureStore.clear(context)
+            SecureStore.clearIfMatches(context, token)
             throw AuthExpiredException()
         }
         if (r.code !in 200..299) throw Exception("请求失败 (${r.code})")

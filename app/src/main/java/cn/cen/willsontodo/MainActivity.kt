@@ -25,16 +25,27 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.glance.appwidget.GlanceAppWidgetManager
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 class MainActivity : Activity() {
-    private val job = Job()
+    private val job = SupervisorJob()
     private val scope = CoroutineScope(Dispatchers.Main + job)
+    private var refreshJob: Job? = null
+    private var loginPollJob: Job? = null
+    private var pollingLoginId: String? = null
+    private val pollWakeup = Channel<Unit>(Channel.CONFLATED)
+    private var isActivityStarted = false
+    private var startingLogin = false
+    private var deviceLoginInProgress = false
+    private var lastLoginError: String? = null
     private lateinit var status: TextView
     private lateinit var listBox: LinearLayout
     private lateinit var input: EditText
@@ -180,7 +191,6 @@ class MainActivity : Activity() {
         setContentView(root)
         updateDeviceUi()
         handleRedeemIntent(intent)
-        refresh()
         checkUpdate(manual = false)
     }
 
@@ -368,14 +378,26 @@ class MainActivity : Activity() {
         // LOCKOUT=7、LOCKOUT_PERMANENT=9、NO_BIOMETRICS=11、HW_NOT_PRESENT=12
         val BIOMETRIC_FALLBACK_ERRORS = setOf(1, 7, 9, 11, 12)
     }
+    override fun onStart() {
+        super.onStart()
+        isActivityStarted = true
+    }
+
+    override fun onStop() {
+        isActivityStarted = false
+        super.onStop()
+    }
+
     override fun onDestroy() {
         super.onDestroy()
         job.cancel()
+        pollWakeup.close()
     }
 
     override fun onResume() {
         super.onResume()
-        refresh()
+        isActivityStarted = true
+        syncStateOnResume()
         // 从「安装未知应用」授权页回来：已下载好的新版直接拉起安装
         val pending = getSharedPreferences("update", MODE_PRIVATE)
             .getString("pending_apk", null)
@@ -388,6 +410,44 @@ class MainActivity : Activity() {
                 catch (e: Exception) { toast("拉起安装失败：${e.message}") }
             }
         }
+    }
+
+    private fun syncStateOnResume() {
+        if (SecureStore.token(this) != null) {
+            lastLoginError = null
+            if (SecureStore.pendingLogin(this) != null) {
+                SecureStore.clearPendingLogin(this)
+            }
+            if (redeemInProgress) {
+                updateDeviceUi()
+            } else {
+                refresh()
+            }
+            return
+        }
+        if (startingLogin || deviceLoginInProgress || redeemInProgress) {
+            updateDeviceUi()
+            return
+        }
+        val pendingLogin = SecureStore.pendingLogin(this)
+        if (pendingLogin != null) {
+            if (pendingLogin.expiresAtMs > 0L && System.currentTimeMillis() > pendingLogin.expiresAtMs + 30_000L) {
+                SecureStore.clearPendingLogin(this, pendingLogin.id)
+            } else {
+                resumeLoginPolling(pendingLogin, immediate = true)
+                return
+            }
+        }
+        if (lastLoginError != null) {
+            updateDeviceUi()
+            loginBtn.visibility = View.VISIBLE
+            loginBtn.isEnabled = true
+            loginBtn.text = "手机确认登录"
+            status.text = lastLoginError
+            listBox.removeAllViews()
+            return
+        }
+        refresh()
     }
 
     // ---- App 内自更新（GitHub Releases）----
@@ -487,20 +547,32 @@ class MainActivity : Activity() {
                 "未登录。点下面按钮，微信/Telegram 会收到确认链接，核对确认码后批准。"
             }
             loginBtn.visibility = View.VISIBLE
+            loginBtn.isEnabled = true
+            loginBtn.text = "手机确认登录"
             listBox.removeAllViews()
             return
         }
         loginBtn.visibility = View.GONE
         status.text = "加载中…"
-        scope.launch {
+        refreshJob?.cancel()
+        refreshJob = scope.launch {
             try {
                 val tasks = withContext(Dispatchers.IO) { TodoApi.todayTasks(this@MainActivity) }
                 status.text = if (tasks.isEmpty()) "今天没有待办" else "今日 ${tasks.size} 条，点一条即完成"
                 render(tasks)
                 updateWidgets()
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: AuthExpiredException) {
+                if (SecureStore.token(this@MainActivity) != null) {
+                    refresh()
+                    return@launch
+                }
                 status.text = "登录已过期，请重新登录"
                 loginBtn.visibility = View.VISIBLE
+                loginBtn.isEnabled = true
+                loginBtn.text = "手机确认登录"
+                listBox.removeAllViews()
                 updateDeviceUi()
             } catch (e: Exception) {
                 status.text = "加载失败：${e.message}"
@@ -549,29 +621,154 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun formatPendingStatus(req: TodoApi.LoginRequest, retrying: Boolean = false): String {
+        val remainSec = ((req.expiresAtMs - System.currentTimeMillis()) / 1000L).coerceAtLeast(0L)
+        return if (retrying) {
+            "确认码 ${req.code}\n网络波动，正在自动重试检查登录状态（剩余 ${remainSec} 秒）…"
+        } else {
+            "确认码 ${req.code}\n已推送确认链接到微信/Telegram，核对确认码一致后点确认（剩余 ${remainSec} 秒）。"
+        }
+    }
+
     private fun startLogin() {
+        if (startingLogin || loginPollJob?.isActive == true) return
+        val existing = SecureStore.pendingLogin(this)
+        if (existing != null && (existing.expiresAtMs <= 0L || System.currentTimeMillis() < existing.expiresAtMs)) {
+            resumeLoginPolling(existing, immediate = true)
+            return
+        }
+        startingLogin = true
+        lastLoginError = null
         loginBtn.isEnabled = false
+        loginBtn.text = "发起登录中…"
         status.text = "正在发起登录…"
         scope.launch {
             try {
-                val req = withContext(Dispatchers.IO) { TodoApi.startLogin() }
-                status.text = "确认码 ${req.code}\n已推送确认链接到微信/Telegram，核对确认码一致后点确认（2 分钟内）。"
-                var token: String? = null
-                var attempts = 0
-                while (attempts < 60) {
-                    attempts++
-                    delay(2000)
-                    token = withContext(Dispatchers.IO) { TodoApi.pollLogin(req) }
-                    if (token != null) break
-                }
-                if (token == null) throw Exception("等待确认超时，请重新发起")
-                SecureStore.saveToken(this@MainActivity, token!!)
-                toast("登录成功")
-                refresh()
+                val req = withContext(Dispatchers.IO) { TodoApi.startAndSaveLogin(applicationContext) }
+                startingLogin = false
+                resumeLoginPolling(req, immediate = false)
+            } catch (e: CancellationException) {
+                startingLogin = false
+                throw e
             } catch (e: Exception) {
-                status.text = "登录失败：${e.message}"
-            } finally {
+                startingLogin = false
+                lastLoginError = "登录失败：${e.message}"
+                status.text = lastLoginError
                 loginBtn.isEnabled = true
+                loginBtn.text = "手机确认登录"
+            }
+        }
+    }
+
+    private fun resumeLoginPolling(req: TodoApi.LoginRequest, immediate: Boolean) {
+        lastLoginError = null
+        updateDeviceUi()
+        loginBtn.visibility = View.VISIBLE
+        loginBtn.isEnabled = false
+        loginBtn.text = "等待确认中…"
+        status.text = if (immediate) {
+            "确认码 ${req.code}\n正在检查登录确认状态…"
+        } else {
+            formatPendingStatus(req)
+        }
+        if (loginPollJob?.isActive == true && pollingLoginId == req.id) {
+            if (immediate) pollWakeup.trySend(Unit)
+            return
+        }
+        loginPollJob?.cancel()
+        pollingLoginId = req.id
+        loginPollJob = scope.launch {
+            var firstRound = true
+            try {
+                while (true) {
+                    if (!isActivityStarted) {
+                        // 切到微信等后台时暂停发起新请求，防后台断网/冻结打断或消耗一次性 qr/status；
+                        // 回到 App 时 onResume 立刻唤醒并 0 延迟查询。
+                        pollWakeup.receive()
+                        if (!isActivityStarted) continue
+                    }
+                    while (pollWakeup.tryReceive().isSuccess) {}
+
+                    if (firstRound && !immediate) {
+                        firstRound = false
+                        withTimeoutOrNull(2000L) { pollWakeup.receive() }
+                        if (!isActivityStarted) continue
+                        while (pollWakeup.tryReceive().isSuccess) {}
+                    } else {
+                        firstRound = false
+                    }
+
+                    if (SecureStore.token(this@MainActivity) != null) {
+                        SecureStore.clearPendingLogin(this@MainActivity)
+                        lastLoginError = null
+                        toast("登录成功")
+                        refresh()
+                        return@launch
+                    }
+
+                    val result = try {
+                        withContext(Dispatchers.IO) {
+                            TodoApi.pollAndSaveLogin(applicationContext, req)
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: IllegalStateException) {
+                        SecureStore.clearPendingLogin(this@MainActivity, req.id)
+                        lastLoginError = "登录失败：${e.message}"
+                        status.text = lastLoginError
+                        return@launch
+                    } catch (e: Exception) {
+                        val now = System.currentTimeMillis()
+                        if (req.expiresAtMs > 0L && now >= req.expiresAtMs + 15_000L) {
+                            SecureStore.clearPendingLogin(this@MainActivity, req.id)
+                            lastLoginError = "登录失败：${e.message ?: "网络异常，请重新发起"}"
+                            status.text = lastLoginError
+                            return@launch
+                        }
+                        if (isActivityStarted) {
+                            status.text = formatPendingStatus(req, retrying = true)
+                        }
+                        withTimeoutOrNull(2000L) { pollWakeup.receive() }
+                        continue
+                    }
+
+                    when (result) {
+                        is TodoApi.PollResult.Approved,
+                        TodoApi.PollResult.AlreadyLoggedIn -> {
+                            lastLoginError = null
+                            toast("登录成功")
+                            refresh()
+                            return@launch
+                        }
+                        TodoApi.PollResult.Expired -> {
+                            SecureStore.clearPendingLogin(this@MainActivity, req.id)
+                            lastLoginError = "登录请求已过期，请重新发起"
+                            status.text = lastLoginError
+                            return@launch
+                        }
+                        TodoApi.PollResult.Pending -> {
+                            val now = System.currentTimeMillis()
+                            if (req.expiresAtMs > 0L && now >= req.expiresAtMs + 15_000L) {
+                                SecureStore.clearPendingLogin(this@MainActivity, req.id)
+                                lastLoginError = "等待确认超时，请重新发起"
+                                status.text = lastLoginError
+                                return@launch
+                            }
+                            if (isActivityStarted) {
+                                status.text = formatPendingStatus(req)
+                            }
+                            withTimeoutOrNull(2000L) { pollWakeup.receive() }
+                        }
+                    }
+                }
+            } finally {
+                if (pollingLoginId == req.id) {
+                    loginPollJob = null
+                    pollingLoginId = null
+                    loginBtn.isEnabled = true
+                    loginBtn.text = "手机确认登录"
+                    updateDeviceUi()
+                }
             }
         }
     }
@@ -604,17 +801,27 @@ class MainActivity : Activity() {
     private fun startDeviceLogin() {
         val devId = DeviceKey.deviceId(this)
         if (devId.isNullOrBlank()) { toast("本机尚未登记"); return }
+        if (deviceLoginInProgress) return
+        deviceLoginInProgress = true
+        lastLoginError = null
         deviceLoginBtn.isEnabled = false
         status.text = "正在使用设备私钥签名登录…"
         scope.launch {
             try {
-                val token = withContext(Dispatchers.IO) { TodoApi.deviceLogin(devId) }
-                SecureStore.saveToken(this@MainActivity, token)
+                withContext(Dispatchers.IO) {
+                    val token = TodoApi.deviceLogin(devId)
+                    SecureStore.saveTokenAndClearPending(applicationContext, token)
+                }
+                loginPollJob?.cancel()
                 toast("设备签名登录成功")
                 refresh()
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                status.text = "设备签名登录失败：${e.message}"
+                lastLoginError = "设备签名登录失败：${e.message}"
+                status.text = lastLoginError
             } finally {
+                deviceLoginInProgress = false
                 deviceLoginBtn.isEnabled = true
             }
         }
