@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.WillsonTodo" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:statusBarColor">#1E1E1E</item>
+        <item name="android:navigationBarColor">#242424</item>
+        <item name="android:colorAccent">#DE4C4A</item>
+        <item name="android:colorPrimary">#DE4C4A</item>
+    </style>
+</resources>

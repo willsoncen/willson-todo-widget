@@ -18,7 +18,26 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
-data class TodoTask(val id: String, val title: String, val due: String, val done: Boolean)
+data class TodoTask(
+    val id: String,
+    val title: String,
+    val due: String,
+    val done: Boolean,
+    val domain: String = "inbox",
+    val priority: String = "normal",
+    val createdAt: String = "",
+    val completedAt: String = ""
+) {
+    fun normalizedDomain(): String {
+        val d = domain.trim().lowercase()
+        return when {
+            d == "life" || d == "family" -> "life"
+            d == "work" || d == "career" || d == "daily" -> "work"
+            d == "learning" || d == "study" -> "learning"
+            else -> "inbox"
+        }
+    }
+}
 
 class AuthExpiredException : Exception("登录已过期")
 
@@ -493,20 +512,28 @@ object TodoApi {
         return JSONObject(r.body.ifBlank { "{}" })
     }
 
-    fun todayTasks(context: Context): List<TodoTask> {
-        val o = authed(context, "/api/tasks?include_done=1")
+    private fun parseTask(t: JSONObject): TodoTask = TodoTask(
+        id = t.optString("id"),
+        title = t.optString("title").ifBlank { t.optString("text") },
+        due = t.optString("due"),
+        done = t.optBoolean("done") || t.optString("status") == "done",
+        domain = t.optString("domain", "inbox").ifBlank { "inbox" },
+        priority = t.optString("priority", "normal").ifBlank { "normal" },
+        createdAt = t.optString("created_at"),
+        completedAt = t.optString("completed_at")
+    )
+
+    fun allTasks(context: Context, includeDone: Boolean = true): List<TodoTask> {
+        val flag = if (includeDone) "1" else "0"
+        val o = authed(context, "/api/tasks?include_done=$flag")
         val arr: JSONArray = o.optJSONArray("tasks") ?: JSONArray()
+        return (0 until arr.length()).map { i -> parseTask(arr.getJSONObject(i)) }
+    }
+
+    fun todayTasks(context: Context): List<TodoTask> {
         val today = LocalDate.now().toString()
-        val all = (0 until arr.length()).map { i ->
-            val t = arr.getJSONObject(i)
-            TodoTask(
-                id = t.optString("id"),
-                title = t.optString("title"),
-                due = t.optString("due"),
-                done = t.optBoolean("done")
-            )
-        }
-        return all.filter { !it.done && it.due.isNotEmpty() && it.due <= today }
+        return allTasks(context, includeDone = true)
+            .filter { !it.done && it.due.isNotEmpty() && it.due <= today }
             .sortedBy { it.due }
     }
 
@@ -514,11 +541,36 @@ object TodoApi {
         authed(context, "/api/tasks/${URLEncoder.encode(id, "UTF-8")}/complete", "POST", "{}")
     }
 
-    fun addToday(context: Context, title: String) {
+    fun reopen(context: Context, id: String) {
+        authed(context, "/api/tasks/${URLEncoder.encode(id, "UTF-8")}/reopen", "POST", "{}")
+    }
+
+    fun deleteTask(context: Context, id: String) {
+        authed(context, "/api/tasks/${URLEncoder.encode(id, "UTF-8")}/delete", "POST", "{}")
+    }
+
+    fun addTask(context: Context, title: String, due: String = "", domain: String = "inbox"): TodoTask? {
         val body = JSONObject()
             .put("title", title)
-            .put("due", LocalDate.now().toString())
+            .put("due", due)
+            .put("domain", domain.ifBlank { "inbox" })
             .toString()
-        authed(context, "/api/tasks", "POST", body)
+        val res = authed(context, "/api/tasks", "POST", body)
+        val t = res.optJSONObject("task")
+        return if (t != null) parseTask(t) else null
+    }
+
+    fun editTask(context: Context, id: String, title: String, due: String): TodoTask? {
+        val body = JSONObject()
+            .put("title", title)
+            .put("due", due)
+            .toString()
+        val res = authed(context, "/api/tasks/${URLEncoder.encode(id, "UTF-8")}", "PATCH", body)
+        val t = res.optJSONObject("task")
+        return if (t != null) parseTask(t) else null
+    }
+
+    fun addToday(context: Context, title: String) {
+        addTask(context, title, LocalDate.now().toString(), "inbox")
     }
 }
