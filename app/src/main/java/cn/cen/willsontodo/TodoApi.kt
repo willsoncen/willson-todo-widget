@@ -214,6 +214,15 @@ object TodoApi {
         if (r.code !in 200..299) throw Exception(extractError(r.body, r.code, "签名批准失败"))
     }
 
+    /** 浏览器 Deep Link 唤起：签名 nonce 完成 redeem，浏览器轮询换 Cookie。 */
+    fun redeemBrowser(deviceId: String, nonce: String) {
+        val signature = DeviceKey.sign("willson-device-redeem:$deviceId:$nonce")
+        val body = JSONObject().put("device_id", deviceId).put("nonce", nonce)
+            .put("signature", signature).toString()
+        val r = request("$AUTH_BASE/api/auth/devices/redeem/complete", "POST", body)
+        if (r.code !in 200..299) throw Exception(extractError(r.body, r.code, "设备认证失败"))
+    }
+
     // ---- 待办 API（与 PWA 同源）----
     private fun authed(context: Context, path: String, method: String = "GET", body: String? = null): JSONObject {
         val token = SecureStore.token(context) ?: throw AuthExpiredException()

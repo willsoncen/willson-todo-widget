@@ -147,9 +147,25 @@ class MainActivity : Activity() {
         })
         setContentView(root)
         updateDeviceUi()
+        handleRedeemIntent(intent)
         refresh()
     }
 
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent); setIntent(intent); handleRedeemIntent(intent)
+    }
+    private fun handleRedeemIntent(intent: android.content.Intent?) {
+        val nonce = intent?.data?.getQueryParameter("nonce") ?: return
+        val devId = DeviceKey.deviceId(this)
+        if (devId == null) { status.text = "本机未登记设备，先登录并登记本机"; return }
+        status.text = "正在用本机安全芯片认证浏览器…"
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) { TodoApi.redeemBrowser(devId, nonce) }
+                status.text = "✅ 已认证，回到浏览器即可进入"
+            } catch (e: Exception) { status.text = "设备认证失败：${e.message}" }
+        }
+    }
     override fun onDestroy() {
         super.onDestroy()
         job.cancel()
