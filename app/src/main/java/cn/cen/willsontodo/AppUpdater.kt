@@ -25,6 +25,9 @@ import java.security.MessageDigest
 object AppUpdater {
     private const val REPO = "willsoncen/willson-todo-widget"
     private const val APK_NAME = "willson-todo.apk"
+    private const val DOWNLOAD_PREFIX = "https://github.com/$REPO/releases/download/"
+    private const val MAX_APK_BYTES = 50L * 1024 * 1024
+    private const val MIN_APK_BYTES = 1024L * 1024
 
     data class ReleaseInfo(val versionCode: Int, val tag: String, val apkUrl: String)
 
@@ -96,18 +99,8 @@ object AppUpdater {
             val tag = o.optString("tag_name")
             val vc = parseTagVersionCode(tag)
                 ?: throw Exception("最新版标记「$tag」无法识别版本号")
-            val assets = o.optJSONArray("assets")
-            var url: String? = null
-            if (assets != null) {
-                for (i in 0 until assets.length()) {
-                    val a = assets.getJSONObject(i)
-                    if (a.optString("name") == APK_NAME) {
-                        url = a.optString("browser_download_url"); break
-                    }
-                }
-            }
-            return ReleaseInfo(vc, tag,
-                url ?: "https://github.com/$REPO/releases/download/$tag/$APK_NAME")
+            // 不信任 JSON 里的 browser_download_url，统一硬编码拼接本仓库下载地址
+            return ReleaseInfo(vc, tag, "$DOWNLOAD_PREFIX$tag/$APK_NAME")
         } finally {
             conn.disconnect()
         }
@@ -119,18 +112,20 @@ object AppUpdater {
      */
     fun download(context: Context, info: ReleaseInfo,
                  onProgress: (percent: Int) -> Unit): File {
+        // 纵深防御：即便 ReleaseInfo 来源被污染，也只下本仓库的包
+        if (!info.apkUrl.startsWith(DOWNLOAD_PREFIX)) {
+            throw Exception("更新下载地址不合法，已放弃")
+        }
         val dir = File(context.cacheDir, "updates").apply { mkdirs() }
+        // 清掉上次中断留下的半成品
+        dir.listFiles()?.filter { it.name.endsWith(".part") }?.forEach { it.delete() }
         val out = File(dir, "willson-todo-${info.tag}.apk")
         val tmp = File(dir, "willson-todo-${info.tag}.apk.part")
-        val conn = (URL(info.apkUrl).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 15000
-            readTimeout = 30000
-            setRequestProperty("User-Agent", "WillsonTodo-Android")
-        }
+        var conn: HttpURLConnection? = null
         try {
-            val code = conn.responseCode
-            if (code !in 200..299) throw Exception("下载失败 (HTTP $code)")
+            conn = openDownloadConnection(info.apkUrl)
             val total = conn.contentLengthLong
+            if (total > MAX_APK_BYTES) throw Exception("安装包异常（过大），已放弃")
             conn.inputStream.use { input ->
                 tmp.outputStream().use { output ->
                     val buf = ByteArray(64 * 1024)
@@ -139,8 +134,11 @@ object AppUpdater {
                     while (true) {
                         val n = input.read(buf)
                         if (n < 0) break
-                        output.write(buf, 0, n)
                         done += n
+                        if (done > MAX_APK_BYTES) {
+                            throw Exception("安装包异常（超过 50MB 上限），已放弃")
+                        }
+                        output.write(buf, 0, n)
                         if (total > 0) {
                             val pct = (done * 100 / total).toInt()
                             if (pct != lastPct) { lastPct = pct; onProgress(pct) }
@@ -152,18 +150,60 @@ object AppUpdater {
             tmp.delete()
             throw e
         } finally {
-            conn.disconnect()
+            conn?.disconnect()
         }
-        if (tmp.length() < 1024 * 1024) {
+        if (tmp.length() < MIN_APK_BYTES) {
             tmp.delete(); throw Exception("下载的安装包异常（太小），已放弃")
         }
-        verifyApk(context, tmp, info)
+        verifyApk(context, tmp, info.versionCode)
         if (out.exists()) out.delete()
         if (!tmp.renameTo(out)) { tmp.delete(); throw Exception("保存安装包失败") }
+        // 清理旧版本 APK，只留刚下好的这一份
+        dir.listFiles()?.filter { it != out }?.forEach { it.delete() }
         return out
     }
 
-    private fun verifyApk(context: Context, apk: File, info: ReleaseInfo) {
+    /**
+     * 手动跟随重定向：GitHub 下载会 302 到 *.githubusercontent.com，
+     * 只允许 https 且目标域在 github.com / *.githubusercontent.com 内。
+     */
+    private fun openDownloadConnection(startUrl: String): HttpURLConnection {
+        var url = URL(startUrl)
+        repeat(5) {
+            val conn = (url.openConnection() as HttpURLConnection).apply {
+                instanceFollowRedirects = false
+                connectTimeout = 15000
+                readTimeout = 30000
+                setRequestProperty("User-Agent", "WillsonTodo-Android")
+            }
+            val code = conn.responseCode
+            if (code in 200..299) return conn
+            if (code in 300..399) {
+                val location = conn.getHeaderField("Location")
+                conn.disconnect()
+                if (location.isNullOrBlank()) throw Exception("下载重定向无目标 (HTTP $code)")
+                val next = URL(url, location)
+                val host = next.host.lowercase()
+                if (next.protocol != "https" ||
+                    !(host == "github.com" || host.endsWith(".githubusercontent.com"))
+                ) {
+                    throw Exception("下载重定向到不允许的域名（$host），已放弃")
+                }
+                url = next
+            } else {
+                conn.disconnect()
+                throw Exception("下载失败 (HTTP $code)")
+            }
+        }
+        throw Exception("下载重定向次数过多，已放弃")
+    }
+
+    /**
+     * 校验待装 APK：包名一致、版本比本机新（给了 expectedVersionCode 时还须
+     * 与预期一致）、单一签名者且证书与本机一致。下载后与 install 前都跑，
+     * 防 pending_apk 指向的文件在等待授权期间被替换。不符抛异常并删文件。
+     */
+    internal fun verifyApk(context: Context, apk: File, expectedVersionCode: Int? = null) {
         val pm = context.packageManager
         val flags = if (Build.VERSION.SDK_INT >= 28)
             PackageManager.GET_SIGNING_CERTIFICATES
@@ -175,9 +215,11 @@ object AppUpdater {
         }
         val archiveVc = if (Build.VERSION.SDK_INT >= 28) archive.longVersionCode.toInt()
             else @Suppress("DEPRECATION") archive.versionCode
-        if (archiveVc != info.versionCode || !isNewer(archiveVc, currentVersionCode(context))) {
+        if (!isNewer(archiveVc, currentVersionCode(context)) ||
+            (expectedVersionCode != null && archiveVc != expectedVersionCode)
+        ) {
             apk.delete()
-            throw Exception("安装包版本 v$archiveVc 与预期 ${info.tag} 不符，已放弃")
+            throw Exception("安装包版本 v$archiveVc 与预期不符，已放弃")
         }
         val mine = signerSha256(pm.getPackageInfo(context.packageName, flags))
         val theirs = signerSha256(archive)
@@ -189,14 +231,15 @@ object AppUpdater {
 
     private fun signerSha256(info: PackageInfo): String? {
         val certs: List<ByteArray> = if (Build.VERSION.SDK_INT >= 28) {
-            info.signingInfo?.apkContentsSigners?.map { it.toByteArray() } ?: emptyList()
+            val signingInfo = info.signingInfo ?: return null
+            if (signingInfo.hasMultipleSigners()) return null
+            signingInfo.apkContentsSigners?.map { it.toByteArray() } ?: emptyList()
         } else {
             @Suppress("DEPRECATION") info.signatures?.map { it.toByteArray() } ?: emptyList()
         }
-        if (certs.isEmpty()) return null
-        val md = MessageDigest.getInstance("SHA-256")
-        return certs.sortedBy { it.size }
-            .joinToString(",") { md.digest(it).joinToString("") { b -> "%02x".format(b) } }
+        if (certs.size != 1) return null
+        return MessageDigest.getInstance("SHA-256").digest(certs[0])
+            .joinToString("") { b -> "%02x".format(b) }
     }
 
     /** Android 8+ 是否已授权本 App 安装未知应用。 */
@@ -211,8 +254,13 @@ object AppUpdater {
         context.startActivity(intent)
     }
 
-    /** 经 FileProvider 拉起系统安装器覆盖安装。调用前先确认 canInstall。 */
+    /**
+     * 经 FileProvider 拉起系统安装器覆盖安装。调用前先确认 canInstall。
+     * 安装前再验一次包（pending_apk 等待授权期间文件可能被替换），
+     * 校验不过抛异常、删文件，绝不拉起安装。
+     */
     fun install(context: Context, apk: File) {
+        verifyApk(context, apk)
         val uri = FileProvider.getUriForFile(
             context, "${context.packageName}.fileprovider", apk)
         val intent = Intent(Intent.ACTION_VIEW).apply {

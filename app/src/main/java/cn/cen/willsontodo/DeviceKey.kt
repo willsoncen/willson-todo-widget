@@ -29,16 +29,32 @@ object DeviceKey {
         if (entry != null) {
             return KeyPair(entry.certificate.publicKey, entry.privateKey)
         }
-        val kpg = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, KEYSTORE_PROVIDER)
-        val spec = KeyGenParameterSpec.Builder(
+        // 优先 StrongBox 安全芯片（Pixel Titan M2），不支持时回落 TEE；私钥均不可导出。
+        // 注意：故意不设 setUserAuthenticationRequired(true)。该属性在密钥生成时
+        // 固化、无法给已登记的现有密钥补加，改 spec 必须换新 alias 并重新登记
+        // 设备（旧登记随之失效）；且它会让所有签名路径（deviceLogin 后台重登、
+        // approve 批准、redeem）每次都弹系统认证。取舍：密钥 spec 保持不变，
+        // 高危的 redeem 路径在 App 层加「确认弹窗 + BiometricPrompt」做门
+        // （见 MainActivity.authenticateUser），现有登记不受影响。
+        // 若将来要硬件级强制：新 alias（如 willson_device_key_v2）生成带
+        // setUserAuthenticationRequired(true) 的密钥 → 重新登记 → 服务端吊销旧设备。
+        fun buildSpec(strongBox: Boolean) = KeyGenParameterSpec.Builder(
             KEY_ALIAS,
             KeyProperties.PURPOSE_SIGN or KeyProperties.PURPOSE_VERIFY
         )
             .setAlgorithmParameterSpec(ECGenParameterSpec("secp256r1"))
             .setDigests(KeyProperties.DIGEST_SHA256)
+            .apply { if (strongBox && android.os.Build.VERSION.SDK_INT >= 28) setIsStrongBoxBacked(true) }
             .build()
-        kpg.initialize(spec)
-        return kpg.generateKeyPair()
+        return try {
+            val kpg = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, KEYSTORE_PROVIDER)
+            kpg.initialize(buildSpec(true))
+            kpg.generateKeyPair()
+        } catch (e: Exception) {
+            val kpg = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, KEYSTORE_PROVIDER)
+            kpg.initialize(buildSpec(false))
+            kpg.generateKeyPair()
+        }
     }
 
     /** 导出 X.509 SPKI DER 公钥的 Base64 编码。 */

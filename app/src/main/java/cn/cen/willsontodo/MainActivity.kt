@@ -1,8 +1,15 @@
 package cn.cen.willsontodo
 
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.KeyguardManager
+import android.content.Context
+import android.content.Intent
 import android.graphics.Color
+import android.hardware.biometrics.BiometricManager
+import android.hardware.biometrics.BiometricPrompt
+import android.os.CancellationSignal
 import android.os.Build
 import android.os.Bundle
 import android.text.InputFilter
@@ -44,6 +51,11 @@ class MainActivity : Activity() {
     private lateinit var versionInfo: TextView
     private var checkingUpdate = false
     private var downloadingUpdate = false
+    // redeem 授权进行中标记：同一时刻只处理一个，防弹窗堆叠/重复签名
+    private var redeemInProgress = false
+    // Keyguard 回落认证（API 26/27 或无生物识别硬件）等待结果时的回调
+    private var pendingAuthSuccess: (() -> Unit)? = null
+    private var pendingAuthAbort: ((String) -> Unit)? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -172,20 +184,189 @@ class MainActivity : Activity() {
         checkUpdate(manual = false)
     }
 
-    override fun onNewIntent(intent: android.content.Intent) {
+    override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent); setIntent(intent); handleRedeemIntent(intent)
     }
-    private fun handleRedeemIntent(intent: android.content.Intent?) {
-        val nonce = intent?.data?.getQueryParameter("nonce") ?: return
+
+    /**
+     * 浏览器 Deep Link redeem 授权。严禁静默签名：严格校验链接 →
+     * 拉服务端发起方信息 → 弹窗展示来源并经用户确认 → 指纹/锁屏认证
+     * 通过后才用设备私钥签名。任意网页都能触发此链接，故每一步都不可省。
+     */
+    private fun handleRedeemIntent(intent: Intent?) {
+        val data = intent?.data ?: return // 普通启动，无链接
+        // 先消费掉链接：旋转重建/重复投递都不会重放同一 nonce
+        intent.data = null
+        val nonce = data.getQueryParameter("nonce")
+        val valid = intent.action == Intent.ACTION_VIEW &&
+            data.scheme == "willsontodo" &&
+            data.host == "auth" &&
+            data.path == "/redeem" &&
+            nonce != null && NONCE_REGEX.matches(nonce)
+        if (!valid || nonce == null) {
+            status.text = "已忽略无效的设备认证链接"
+            return
+        }
+        if (redeemInProgress) {
+            toast("已有一个待确认的认证请求，先处理完它")
+            return
+        }
         val devId = DeviceKey.deviceId(this)
         if (devId == null) { status.text = "本机未登记设备，先登录并登记本机"; return }
-        status.text = "正在用本机安全芯片认证浏览器…"
+        redeemInProgress = true
+        status.text = "收到浏览器登录授权请求，正在核对请求来源…"
+        scope.launch {
+            // 接口未就绪/网络失败时 info=null：弹窗照常弹，但明确警告来源未知
+            val info = try {
+                withContext(Dispatchers.IO) { TodoApi.redeemInfo(nonce) }
+            } catch (e: Exception) { null }
+            if (isFinishing || isDestroyed) { redeemInProgress = false; return@launch }
+            showRedeemConfirmDialog(devId, nonce, info)
+        }
+    }
+
+    private fun showRedeemConfirmDialog(devId: String, nonce: String, info: TodoApi.RedeemInfo?) {
+        val msg = StringBuilder()
+        msg.append("有浏览器请求用本机设备密钥登录，批准后它将获得长期登录态。\n")
+        if (info == null) {
+            msg.append("\n⚠ 无法获取请求来源（服务端信息接口未就绪或网络失败），来源未知。")
+            msg.append("\n不是你本人刚刚在浏览器发起的登录，就点「取消」。")
+        } else {
+            msg.append("\n请求浏览器：${info.ua.ifBlank { "未知" }}")
+            msg.append("\n请求 IP：${info.ip.ifBlank { "未知" }}")
+            when (info.stranger) {
+                true -> msg.append("\n⚠ 陌生网络：该 IP 不是你的常用网络，务必确认是你本人操作。")
+                false -> msg.append("\n网络：常用网络")
+                null -> msg.append("\n⚠ 无法判断是否为常用网络。")
+            }
+            if (info.code.isNotBlank()) {
+                msg.append("\n确认码：${info.code}（与浏览器页面上显示的一致才批准）")
+            }
+            msg.append("\n\n不是你本人刚刚发起的登录，就点「取消」。")
+        }
+        AlertDialog.Builder(this)
+            .setTitle("授权浏览器登录？")
+            .setMessage(msg.toString())
+            .setCancelable(false)
+            .setNegativeButton("取消") { _, _ ->
+                redeemInProgress = false
+                status.text = "已取消浏览器登录授权，未签名"
+            }
+            .setPositiveButton("确认授权") { _, _ ->
+                authenticateUser(
+                    onSuccess = { signRedeem(devId, nonce) },
+                    onAbort = { reason ->
+                        redeemInProgress = false
+                        status.text = reason
+                    }
+                )
+            }
+            .show()
+    }
+
+    private fun signRedeem(devId: String, nonce: String) {
+        status.text = "认证通过，正在用本机安全芯片认证浏览器…"
         scope.launch {
             try {
                 withContext(Dispatchers.IO) { TodoApi.redeemBrowser(devId, nonce) }
                 status.text = "✅ 已认证，回到浏览器即可进入"
-            } catch (e: Exception) { status.text = "设备认证失败：${e.message}" }
+            } catch (e: Exception) {
+                status.text = "设备认证失败：${e.message}"
+            } finally {
+                redeemInProgress = false
+            }
         }
+    }
+
+    /**
+     * 用户认证门：API 28+ 用 framework BiometricPrompt（强生物识别或锁屏凭据），
+     * API 26/27 或无生物识别硬件时回落 Keyguard 锁屏确认。无锁屏直接拒绝——
+     * redeem 签发的是长期登录态，不允许无任何认证就签名。
+     * 不引入 androidx.biometric：它要求 FragmentActivity，本 App 是普通 Activity，
+     * 且 framework API 已足够，少一个依赖少一份供应链面。
+     */
+    @SuppressLint("NewApi")
+    private fun authenticateUser(onSuccess: () -> Unit, onAbort: (String) -> Unit) {
+        val keyguard = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+        if (!keyguard.isDeviceSecure) {
+            onAbort("本机未设置锁屏（指纹/PIN/图案），拒绝签名。请先设置锁屏再重试。")
+            return
+        }
+        if (Build.VERSION.SDK_INT < 28) {
+            confirmViaKeyguard(keyguard, onSuccess, onAbort)
+            return
+        }
+        val prompt = BiometricPrompt.Builder(this)
+            .setTitle("确认授权浏览器登录")
+            .setSubtitle("验证指纹或锁屏凭据后，才会用设备密钥签名")
+            .apply {
+                if (Build.VERSION.SDK_INT >= 30) {
+                    setAllowedAuthenticators(
+                        BiometricManager.Authenticators.BIOMETRIC_STRONG or
+                            BiometricManager.Authenticators.DEVICE_CREDENTIAL
+                    )
+                } else {
+                    @Suppress("DEPRECATION")
+                    setDeviceCredentialAllowed(true)
+                }
+            }
+            .build()
+        prompt.authenticate(
+            CancellationSignal(), mainExecutor,
+            object : BiometricPrompt.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult?) {
+                    onSuccess()
+                }
+
+                override fun onAuthenticationError(errorCode: Int, errString: CharSequence?) {
+                    // 无硬件/未录入/锁死等：回落锁屏凭据确认；用户主动取消则直接中止
+                    if (errorCode in BIOMETRIC_FALLBACK_ERRORS) {
+                        confirmViaKeyguard(keyguard, onSuccess, onAbort)
+                    } else {
+                        onAbort("已取消认证，未签名")
+                    }
+                }
+                // onAuthenticationFailed：单次识别失败，系统弹窗仍在，等用户重试，不处理
+            }
+        )
+    }
+
+    private fun confirmViaKeyguard(
+        keyguard: KeyguardManager,
+        onSuccess: () -> Unit,
+        onAbort: (String) -> Unit
+    ) {
+        val intent = keyguard.createConfirmDeviceCredentialIntent(
+            "确认授权浏览器登录", "输入锁屏凭据后，才会用设备密钥签名"
+        )
+        if (intent == null) {
+            onAbort("本机未设置锁屏凭据，拒绝签名")
+            return
+        }
+        pendingAuthSuccess = onSuccess
+        pendingAuthAbort = onAbort
+        @Suppress("DEPRECATION")
+        startActivityForResult(intent, REQ_CONFIRM_CREDENTIAL)
+    }
+
+    @Deprecated("framework Keyguard 回落用")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != REQ_CONFIRM_CREDENTIAL) return
+        val onSuccess = pendingAuthSuccess
+        val onAbort = pendingAuthAbort
+        pendingAuthSuccess = null
+        pendingAuthAbort = null
+        if (resultCode == RESULT_OK) onSuccess?.invoke()
+        else onAbort?.invoke("已取消认证，未签名")
+    }
+
+    private companion object {
+        val NONCE_REGEX = Regex("^[A-Za-z0-9_-]{20,64}$")
+        const val REQ_CONFIRM_CREDENTIAL = 4101
+        // BiometricPrompt 错误码中可回落锁屏确认的：HW_UNAVAILABLE=1、
+        // LOCKOUT=7、LOCKOUT_PERMANENT=9、NO_BIOMETRICS=11、HW_NOT_PRESENT=12
+        val BIOMETRIC_FALLBACK_ERRORS = setOf(1, 7, 9, 11, 12)
     }
     override fun onDestroy() {
         super.onDestroy()

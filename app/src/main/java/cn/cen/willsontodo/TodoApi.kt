@@ -126,6 +126,18 @@ object TodoApi {
         return cookie.substringAfter("arm_gate_session=").substringBefore(";")
     }
 
+    /**
+     * 保存服务端轮换下发的新会话 Cookie。auth-gate 每日轮换 token，
+     * 不接住新值的话旧 token 过宽限期后 App 会天天 401 掉登录。
+     * 空值（服务端清 Cookie）不保存，避免把有效会话覆盖成空。
+     */
+    private fun saveRotatedCookie(context: Context, r: Resp) {
+        val rotated = extractSessionCookie(r.setCookies)?.trim()
+        if (!rotated.isNullOrBlank() && rotated != SecureStore.token(context)) {
+            SecureStore.saveToken(context, rotated)
+        }
+    }
+
     // ---- 手机确认登录（复用 auth-gate 现有流程）----
     data class LoginRequest(val id: String, val secret: String, val code: String)
 
@@ -166,6 +178,7 @@ object TodoApi {
             throw AuthExpiredException()
         }
         if (r.code !in 200..299) throw Exception(extractError(r.body, r.code, "登记设备失败"))
+        saveRotatedCookie(context, r)
         val o = JSONObject(r.body)
         return RegisteredDevice(
             deviceId = o.getString("device_id"),
@@ -214,7 +227,42 @@ object TodoApi {
         if (r.code !in 200..299) throw Exception(extractError(r.body, r.code, "签名批准失败"))
     }
 
-    /** 浏览器 Deep Link 唤起：签名 nonce 完成 redeem，浏览器轮询换 Cookie。 */
+    /** redeem 发起方信息（服务端按 nonce 记录的浏览器 IP/UA/是否陌生网络）。 */
+    data class RedeemInfo(
+        val ip: String,
+        val ua: String,
+        /** true=陌生网络，false=常用网络，null=服务端未给出判断 */
+        val stranger: Boolean?,
+        val code: String
+    )
+
+    /**
+     * 拉 redeem 请求来源，供确认弹窗展示。nonce 本身即凭据（与 redeem/complete
+     * 一致，不带会话 Cookie）。接口未上线/请求已过期时抛异常，调用方按
+     * 「来源未知」警告展示，绝不因此跳过确认。
+     */
+    fun redeemInfo(nonce: String): RedeemInfo {
+        val q = URLEncoder.encode(nonce, "UTF-8")
+        val r = request("$AUTH_BASE/api/auth/devices/redeem/info?nonce=$q")
+        if (r.code !in 200..299) throw Exception(extractError(r.body, r.code, "获取请求来源失败"))
+        val o = JSONObject(r.body)
+        // 字段名容错：服务端并行开发中，兼容几种常见命名
+        val stranger = when {
+            o.has("stranger") && !o.isNull("stranger") -> o.optBoolean("stranger")
+            o.has("is_stranger") && !o.isNull("is_stranger") -> o.optBoolean("is_stranger")
+            o.has("known_network") && !o.isNull("known_network") -> !o.optBoolean("known_network")
+            else -> null
+        }
+        return RedeemInfo(
+            ip = o.optString("ip"),
+            ua = o.optString("ua").ifBlank { o.optString("user_agent") }
+                .ifBlank { o.optString("browser") },
+            stranger = stranger,
+            code = o.optString("code").ifBlank { o.optString("confirm_code") }
+        )
+    }
+
+    /** 浏览器 Deep Link 唤起：签名 nonce 完成 redeem，浏览器轮询换 Cookie。调用方必须先经用户确认+生物识别。 */
     fun redeemBrowser(deviceId: String, nonce: String) {
         val signature = DeviceKey.sign("willson-device-redeem:$deviceId:$nonce")
         val body = JSONObject().put("device_id", deviceId).put("nonce", nonce)
@@ -232,6 +280,7 @@ object TodoApi {
             throw AuthExpiredException()
         }
         if (r.code !in 200..299) throw Exception("请求失败 (${r.code})")
+        saveRotatedCookie(context, r)
         return JSONObject(r.body.ifBlank { "{}" })
     }
 
