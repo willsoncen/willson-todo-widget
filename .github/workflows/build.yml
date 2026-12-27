@@ -16,20 +16,41 @@ jobs:
           java-version: '17'
       - name: Remove local mirror repos (CI resolves online)
         run: sed -i '/\.m2repo/d' settings.gradle.kts
-      - name: Build debug APK
+      - name: Decode fixed signing keystore (from Actions Secrets)
+        env:
+          KS_B64: ${{ secrets.WILLSON_KEYSTORE_B64 }}
+        run: |
+          test -n "$KS_B64" || { echo "WILLSON_KEYSTORE_B64 secret missing"; exit 1; }
+          printf '%s' "$KS_B64" | base64 -d > "$RUNNER_TEMP/willson-release.p12"
+          chmod 600 "$RUNNER_TEMP/willson-release.p12"
+      - name: Build release APK (fixed signature, supports in-app self-update)
+        env:
+          WILLSON_KEYSTORE_PATH: ${{ runner.temp }}/willson-release.p12
+          WILLSON_KEYSTORE_PASSWORD: ${{ secrets.WILLSON_KEYSTORE_PASSWORD }}
         run: |
           gradle wrapper --gradle-version 8.5
-          ./gradlew assembleDebug --stacktrace
+          ./gradlew assembleRelease --stacktrace
+      - name: Read version from build.gradle.kts
+        id: ver
+        run: |
+          VC=$(grep -oE 'versionCode = [0-9]+' app/build.gradle.kts | grep -oE '[0-9]+' | head -1)
+          VN=$(grep -oE 'versionName = "[^"]+"' app/build.gradle.kts | cut -d'"' -f2 | head -1)
+          test -n "$VC" && test -n "$VN"
+          echo "code=$VC" >> "$GITHUB_OUTPUT"
+          echo "name=$VN" >> "$GITHUB_OUTPUT"
+          echo "versionCode=$VC versionName=$VN tag=v$VC"
       - uses: actions/upload-artifact@v4
         with:
           name: willson-todo-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
-      - name: Publish APK to release
+          path: app/build/outputs/apk/release/app-release.apk
+      - name: Publish APK to release (tag v<versionCode>, App self-update source)
         env:
           GH_TOKEN: ${{ github.token }}
+          VC: ${{ steps.ver.outputs.code }}
+          VN: ${{ steps.ver.outputs.name }}
         run: |
-          cp app/build/outputs/apk/debug/app-debug.apk willson-todo.apk
-          gh release create "build-${{ github.run_number }}" willson-todo.apk \
-            --title "Willson Todo build ${{ github.run_number }}" \
-            --notes "Pixel Glance widget APK (debug signed, sideload)" || \
-          gh release upload "build-${{ github.run_number }}" willson-todo.apk --clobber
+          cp app/build/outputs/apk/release/app-release.apk willson-todo.apk
+          NOTES="Willson Todo $VN (versionCode $VC). Fixed-signature sideload APK; installed App checks this repo's latest release and self-updates in-app."
+          gh release create "v$VC" willson-todo.apk \
+            --title "Willson Todo $VN (v$VC)" --notes "$NOTES" || \
+          gh release upload "v$VC" willson-todo.apk --clobber

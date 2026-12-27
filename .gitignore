@@ -1,0 +1,10 @@
+# 签名密钥绝不进仓库（CI 走 GitHub Actions Secrets，本地备份在 signing/）
+signing/
+*.p12
+*.jks
+*.keystore
+local.properties
+.gradle/
+build/
+app/build/
+*.apk

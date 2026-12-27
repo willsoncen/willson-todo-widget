@@ -1,6 +1,7 @@
 package cn.cen.willsontodo
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
@@ -39,6 +40,10 @@ class MainActivity : Activity() {
     private lateinit var approveRow: LinearLayout
     private lateinit var approveCodeInput: EditText
     private lateinit var approveBtn: Button
+    private lateinit var updateBtn: Button
+    private lateinit var versionInfo: TextView
+    private var checkingUpdate = false
+    private var downloadingUpdate = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -60,6 +65,21 @@ class MainActivity : Activity() {
             setPadding(0, halfPad, 0, halfPad)
         }
         root.addView(status)
+        val updateRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        versionInfo = TextView(this).apply {
+            text = "版本 ${AppUpdater.currentVersionName(this@MainActivity)}" +
+                " (v${AppUpdater.currentVersionCode(this@MainActivity)})"
+            textSize = 13f
+            setTextColor(Color.parseColor("#80868B"))
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        updateRow.addView(versionInfo, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        updateBtn = Button(this).apply {
+            text = "检查更新"
+            setOnClickListener { checkUpdate(manual = true) }
+        }
+        updateRow.addView(updateBtn)
+        root.addView(updateRow)
         loginBtn = Button(this).apply {
             text = "手机确认登录"
             setOnClickListener { startLogin() }
@@ -149,6 +169,7 @@ class MainActivity : Activity() {
         updateDeviceUi()
         handleRedeemIntent(intent)
         refresh()
+        checkUpdate(manual = false)
     }
 
     override fun onNewIntent(intent: android.content.Intent) {
@@ -174,6 +195,89 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         refresh()
+        // 从「安装未知应用」授权页回来：已下载好的新版直接拉起安装
+        val pending = getSharedPreferences("update", MODE_PRIVATE)
+            .getString("pending_apk", null)
+        if (pending != null && AppUpdater.canInstall(this)) {
+            val f = java.io.File(pending)
+            getSharedPreferences("update", MODE_PRIVATE).edit()
+                .remove("pending_apk").apply()
+            if (f.exists()) {
+                try { AppUpdater.install(this, f) }
+                catch (e: Exception) { toast("拉起安装失败：${e.message}") }
+            }
+        }
+    }
+
+    // ---- App 内自更新（GitHub Releases）----
+    private fun checkUpdate(manual: Boolean) {
+        if (checkingUpdate || downloadingUpdate) return
+        checkingUpdate = true
+        if (manual) { updateBtn.isEnabled = false; updateBtn.text = "检查中…" }
+        scope.launch {
+            try {
+                val info = withContext(Dispatchers.IO) { AppUpdater.checkLatest() }
+                val current = AppUpdater.currentVersionCode(this@MainActivity)
+                if (AppUpdater.isNewer(info.versionCode, current)) {
+                    AlertDialog.Builder(this@MainActivity)
+                        .setTitle("发现新版 ${info.tag}")
+                        .setMessage("当前版本 v$current，新版 ${info.tag}。\n" +
+                            "点「立即更新」在 App 内下载并覆盖安装，数据和登录保留。")
+                        .setPositiveButton("立即更新") { _, _ -> downloadAndInstall(info) }
+                        .setNegativeButton("稍后", null)
+                        .show()
+                } else if (manual) {
+                    toast("已是最新版 v$current")
+                }
+            } catch (e: Exception) {
+                if (manual) toast(e.message ?: "检查更新失败")
+            } finally {
+                checkingUpdate = false
+                updateBtn.isEnabled = true
+                updateBtn.text = "检查更新"
+            }
+        }
+    }
+
+    private fun downloadAndInstall(info: AppUpdater.ReleaseInfo) {
+        if (downloadingUpdate) return
+        downloadingUpdate = true
+        updateBtn.isEnabled = false
+        updateBtn.text = "下载中 0%"
+        scope.launch {
+            try {
+                val apk = withContext(Dispatchers.IO) {
+                    AppUpdater.download(this@MainActivity, info) { pct ->
+                        runOnUiThread { updateBtn.text = "下载中 $pct%" }
+                    }
+                }
+                if (AppUpdater.canInstall(this@MainActivity)) {
+                    toast("下载完成，正在拉起安装")
+                    AppUpdater.install(this@MainActivity, apk)
+                } else {
+                    // 首次自更新：先去系统设置授权一次，回来自动继续安装
+                    getSharedPreferences("update", MODE_PRIVATE).edit()
+                        .putString("pending_apk", apk.absolutePath).apply()
+                    AlertDialog.Builder(this@MainActivity)
+                        .setTitle("首次更新需授权一次")
+                        .setMessage("新版已下载好。点「去授权」，在系统设置里允许" +
+                            "「Willson 待办」安装未知应用，返回 App 后会自动继续安装。" +
+                            "授权一次后，以后更新不用再授权。")
+                        .setPositiveButton("去授权") { _, _ ->
+                            try { AppUpdater.openInstallPermissionSettings(this@MainActivity) }
+                            catch (e: Exception) { toast("打开设置失败：${e.message}") }
+                        }
+                        .setNegativeButton("取消", null)
+                        .show()
+                }
+            } catch (e: Exception) {
+                toast("更新失败：${e.message}")
+            } finally {
+                downloadingUpdate = false
+                updateBtn.isEnabled = true
+                updateBtn.text = "检查更新"
+            }
+        }
     }
 
     private fun updateDeviceUi() {

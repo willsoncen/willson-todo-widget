@@ -25,3 +25,17 @@
 或 GitHub Actions：`.github/workflows/build.yml`，产物 artifact `willson-todo-apk`。
 
 华为服务卡片为第二阶段，单独做。
+
+## App 内自更新（v1.4 / versionCode 5 起）
+- 启动自动检查 + 首页「检查更新」按钮：查本仓库 GitHub Releases 最新版，
+  tag 形如 `v<versionCode>`，比本机 versionCode 大才提示。
+- 点「立即更新」App 内下载 APK 到 cache，校验包名/版本号/签名证书与本机
+  一致后经 FileProvider 拉起系统安装器覆盖安装，数据与登录保留。
+- 首次自更新需在系统设置里允许本 App「安装未知应用」一次，之后不用再授权。
+- 签名固定：CI 从 Actions Secrets（WILLSON_KEYSTORE_B64 /
+  WILLSON_KEYSTORE_PASSWORD）注入 keystore 构建 release 包；密钥不进仓库。
+  注意：v5 之前的 build-N 包是 CI 临时 debug 签名，每次证书都不同、无法
+  覆盖安装；装 v5 前需先卸载旧版（卸载会清登录与设备登记，装完重新登录
+  并重新登记本机），v5 起同证书，之后全走 App 内自更新。
+- 发版：递增 `app/build.gradle.kts` 的 versionCode/versionName，推 main，
+  Actions 自动构建并发布 Release `v<versionCode>`。
