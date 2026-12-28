@@ -265,7 +265,7 @@ private fun WidgetContent(state: WidgetState, p: WidgetPalette) {
                     .defaultWeight()
                     .height(1.dp)
                     .background(GlanceColorProvider(p.divider))
-            )
+            ) {}
             Spacer(GlanceModifier.width(18.dp))
         }
 
@@ -488,7 +488,7 @@ private fun TaskRow(task: TodoTask, today: LocalDate, p: WidgetPalette) {
                                 .size(7.dp)
                                 .cornerRadius(4.dp)
                                 .background(GlanceColorProvider(domainColor))
-                        )
+                        ) {}
                         Spacer(GlanceModifier.width(4.dp))
                         Text(
                             domainLabel,
@@ -532,7 +532,7 @@ private fun TaskRow(task: TodoTask, today: LocalDate, p: WidgetPalette) {
                     .defaultWeight()
                     .height(1.dp)
                     .background(GlanceColorProvider(p.divider))
-            )
+            ) {}
             Spacer(GlanceModifier.width(18.dp))
         }
     }
