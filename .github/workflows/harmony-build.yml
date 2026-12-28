@@ -1,0 +1,65 @@
+name: Build Willson Todo HarmonyOS HAP (unsigned)
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'harmony/**'
+      - '.github/workflows/harmony-build.yml'
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/dalongzhuazi/harmonyos-ci:api26r
+    defaults:
+      run:
+        shell: bash
+        working-directory: harmony
+    steps:
+      - uses: actions/checkout@v4
+      - name: Strip signing config (CI emits unsigned HAP)
+        run: |
+          python3 - <<'PY'
+          import json, re
+          p = 'build-profile.json5'
+          s = open(p).read()
+          s = re.sub(r'//.*', '', s)
+          d = json.loads(s)
+          app = d.get('app', {})
+          app.pop('signingConfigs', None)
+          for prod in app.get('products', []):
+              prod.pop('signingConfig', None)
+          open(p, 'w').write(json.dumps(d, indent=2))
+          print(open(p).read())
+          PY
+      - name: Install ohpm dependencies
+        run: ohpm install --all
+      - name: Build unsigned HAP
+        run: hvigorw assembleHap --mode module -p product=default -p buildMode=debug --no-daemon --stacktrace
+      - name: Verify HAP
+        run: |
+          ls -la entry/build/default/outputs/default/
+          test -s entry/build/default/outputs/default/entry-default-unsigned.hap
+      - uses: actions/upload-artifact@v4
+        with:
+          name: willson-todo-harmony-unsigned-hap
+          path: harmony/entry/build/default/outputs/default/entry-default-unsigned.hap
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: willson-todo-harmony-unsigned-hap
+      - name: Publish unsigned HAP to harmony-nightly prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp entry-default-unsigned.hap willson-todo-harmony-unsigned.hap
+          gh release delete harmony-nightly --yes --cleanup-tag -R "$GITHUB_REPOSITORY" || true
+          gh release create harmony-nightly willson-todo-harmony-unsigned.hap \
+            -R "$GITHUB_REPOSITORY" --prerelease \
+            --title "Willson Todo HarmonyOS unsigned HAP (CI)" \
+            --notes "CI 编译的未签名 HAP，不能直接安装。装机需 DevEco 手动签名（双机 UDID + 调试证书/Profile），见 harmony/README.md。"
