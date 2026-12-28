@@ -142,6 +142,7 @@ class MainActivity : Activity() {
         applyPaletteToChrome()
         renderAll()
         handleRedeemIntent(intent)
+        handleWidgetIntent(intent)
         requestNotificationPermissionIfNeeded()
         checkUpdate(manual = false)
     }
@@ -150,6 +151,17 @@ class MainActivity : Activity() {
         super.onNewIntent(intent)
         setIntent(intent)
         handleRedeemIntent(intent)
+        handleWidgetIntent(intent)
+    }
+
+    /** 小组件右上角红色添加钮：切到今日页并直接打开速记新建。 */
+    private fun handleWidgetIntent(intent: Intent?) {
+        if (intent?.getBooleanExtra("open_quick_add", false) != true) return
+        intent.removeExtra("open_quick_add")
+        currentTab = MainTab.TODAY
+        subPage = SubPage.None
+        renderAll()
+        rootFrame.post { openQuickAdd() }
     }
 
     override fun onStart() {
