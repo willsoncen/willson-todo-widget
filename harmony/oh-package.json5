@@ -1,1 +1,10 @@
-{"author":"cen","dependencies":{},"description":"Willson todo HarmonyOS card probe (ArkTS)","license":"UNLICENSED","main":"","modelVersion":"5.0.5","name":"willson-todo-harmony","version":"0.1.0"}
+{
+  "author": "cen",
+  "dependencies": {},
+  "description": "Willson todo HarmonyOS card probe (ArkTS)",
+  "license": "UNLICENSED",
+  "main": "",
+  "modelVersion": "26.0.0",
+  "name": "willson-todo-harmony",
+  "version": "0.1.0"
+}

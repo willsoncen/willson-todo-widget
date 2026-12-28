@@ -1,1 +1,10 @@
-{"author":"cen","dependencies":{},"description":"Willson todo entry module (HAP)","license":"UNLICENSED","main":"","modelVersion":"5.0.5","name":"entry","version":"0.1.0"}
+{
+  "author": "cen",
+  "dependencies": {},
+  "description": "Willson todo entry module (HAP)",
+  "license": "UNLICENSED",
+  "main": "",
+  "modelVersion": "26.0.0",
+  "name": "entry",
+  "version": "0.1.0"
+}
